@@ -27,4 +27,4 @@ __all__ = [
     "VLM_SYSTEM_PROMPT_EN",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"

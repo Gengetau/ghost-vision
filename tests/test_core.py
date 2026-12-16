@@ -1,4 +1,4 @@
-"""Unit tests for Ghost Vision v0.2.0 core compositor."""
+"""Unit tests for Ghost Vision v0.2.1 core compositor."""
 
 from __future__ import annotations
 
@@ -16,10 +16,16 @@ from ghost_vision.core import (
 )
 
 
-def _make_ball_frame(x: int, y: int, size: tuple[int, int] = (160, 120)) -> Image.Image:
+def _make_ball_frame(
+    x: int,
+    y: int,
+    radius: int = 12,
+    color: tuple[int, int, int] = (250, 250, 250),
+    size: tuple[int, int] = (160, 120),
+) -> Image.Image:
     img = Image.new("RGB", size, (16, 16, 20))
     draw = ImageDraw.Draw(img)
-    draw.ellipse((x - 12, y - 12, x + 12, y + 12), fill=(250, 250, 250))
+    draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=color)
     return img
 
 
@@ -39,35 +45,61 @@ class TestGhostVisionV2(unittest.TestCase):
         out = compose_ghost_frame([f1, f2, f3], config=cfg)
         arr = np.asarray(out)
 
-        oldest_val = int(arr[60, 30, 0])
-        middle_val = int(arr[60, 80, 0])
-        newest_val = int(arr[60, 130, 0])
+        self.assertGreater(int(arr[60, 130, 0]), int(arr[60, 80, 0]))
+        self.assertGreater(int(arr[60, 80, 0]), int(arr[60, 30, 0]))
 
-        self.assertGreater(newest_val, middle_val)
-        self.assertGreater(middle_val, oldest_val)
+    def test_small_object_on_960x540_not_misclassified_as_static(self) -> None:
+        # 40px-diameter ball moving 60px on a 960x540 frame (global mean diff ~0.002).
+        f1 = _make_ball_frame(200, 270, radius=20, size=(960, 540))
+        f2 = _make_ball_frame(260, 270, radius=20, size=(960, 540))
+        f3 = _make_ball_frame(320, 270, radius=20, size=(960, 540))
 
-    def test_diff_mode_keeps_newest_subject_solid_and_paints_cyan_violet_trails(self) -> None:
-        f1 = _make_ball_frame(30, 60)
-        f2 = _make_ball_frame(80, 60)
-        f3 = _make_ball_frame(130, 60)
-
-        cfg = GhostConfig(mode="diff", adaptive=False, blur_radii=(0.0, 0.0, 0.0), max_width=None)
-        res = compose_ghost_result([f1, f2, f3], config=cfg)
+        res = compose_ghost_result([f1, f2, f3], config=GhostConfig(max_width=960))
+        self.assertEqual(res.mode_used, "ghost_diff")
         arr = np.asarray(res.image)
+        # Trail at x=200 and x=260 must be visible above dark background (16).
+        self.assertGreater(int(arr[270, 260, 0]), 50)
+        self.assertGreater(int(arr[270, 200, 0]), 35)
 
-        # Newest subject at x=130 stays ~100% solid white!
-        self.assertGreaterEqual(int(arr[60, 130, 0]), 245)
-        self.assertGreaterEqual(int(arr[60, 130, 1]), 245)
-        self.assertGreaterEqual(int(arr[60, 130, 2]), 245)
+    def test_noisy_background_not_corrupted_by_blurred_t2_diff(self) -> None:
+        # Regression test: diff_21 must use UNBLURRED t-2 so textured backgrounds stay untouched.
+        rng = np.random.default_rng(7)
+        bg = rng.integers(20, 235, size=(120, 160, 3), dtype=np.uint8)
+        f1 = Image.fromarray(bg.copy())
+        f2 = Image.fromarray(bg.copy())
+        f3 = Image.fromarray(bg.copy())
+        ImageDraw.Draw(f1).ellipse((20, 48, 44, 72), fill=(250, 250, 250))
+        ImageDraw.Draw(f2).ellipse((68, 48, 92, 72), fill=(250, 250, 250))
+        ImageDraw.Draw(f3).ellipse((116, 48, 140, 72), fill=(250, 250, 250))
 
-        # Oldest trail at x=30 is tinted cool cyan (B > R).
-        r_old, g_old, b_old = [int(v) for v in arr[60, 30]]
-        self.assertGreater(b_old, r_old + 20)
+        res = compose_ghost_result(
+            [f1, f2, f3],
+            config=GhostConfig(mode="diff", adaptive=False, blur_radii=(0.0, 0.0, 2.0), max_width=None),
+        )
+        out_arr = np.asarray(res.image)
+        f3_arr = np.asarray(f3)
+        # Top half of frame (y < 30) is pure static textured background: >99% must be identical to f3.
+        unchanged = np.mean(np.all(out_arr[:30] == f3_arr[:30], axis=2))
+        self.assertGreater(unchanged, 0.99)
+        # Newest subject center at (128, 60) must stay 100% solid white.
+        self.assertGreaterEqual(int(out_arr[60, 128, 0]), 248)
 
-        # Middle trail at x=80 is tinted soft violet (R & B > G).
-        r_mid, g_mid, b_mid = [int(v) for v in arr[60, 80]]
-        self.assertGreater(r_mid, g_mid)
-        self.assertGreater(b_mid, g_mid)
+    def test_yellow_ball_preserves_yellow_hue_in_trails(self) -> None:
+        yellow = (250, 230, 30)
+        f1 = _make_ball_frame(30, 60, color=yellow)
+        f2 = _make_ball_frame(80, 60, color=yellow)
+        f3 = _make_ball_frame(130, 60, color=yellow)
+
+        res = compose_ghost_result(
+            [f1, f2, f3],
+            config=GhostConfig(mode="diff", adaptive=False, blur_radii=(0.0, 0.0, 0.0), max_width=None),
+        )
+        arr = np.asarray(res.image)
+        # Both trails should remain warm yellow (R and G clearly higher than B, never green/cyan).
+        for x in (30, 80, 130):
+            r, g, b = [int(v) for v in arr[60, x]]
+            self.assertGreater(r, b + 20)
+            self.assertGreater(g, b + 15)
 
     def test_adaptive_static_passthrough(self) -> None:
         f1 = _make_ball_frame(80, 60)
@@ -99,11 +131,9 @@ class TestGhostVisionV2(unittest.TestCase):
         self.assertFalse(r2.scene_cut)
         self.assertTrue(r3.scene_cut)
         self.assertEqual(r3.mode_used, "strip_1x3")
-        # 1x3 strip should be much wider than tall.
         self.assertGreater(r3.image.width / float(r3.image.height), 3.0)
 
     def test_fft_motion_direction_sign(self) -> None:
-        # Create a textured frame and shift it RIGHT by +16 px -> dx_pct should be positive.
         rng = np.random.default_rng(42)
         base = rng.integers(30, 225, size=(90, 160, 3), dtype=np.uint8)
         shifted_right = np.roll(base, shift=16, axis=1)

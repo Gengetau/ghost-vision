@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ghost-vision"
-version = "0.2.0"
+version = "0.2.1"
 description = "Temporal motion-ghosting (diff trails + adaptive 1x3 strip + FFT motion hint) preprocessor and MCP plugin for VLMs."
 readme = "README.md"
 requires-python = ">=3.10"
