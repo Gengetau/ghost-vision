@@ -101,8 +101,8 @@ class GhostConfig:
     oldest_tint_rgb: tuple[float, float, float] = (0.92, 1.0, 1.12)
     oldest_tint_offset: tuple[float, float, float] = (0.0, 0.0, 6.0)
 
-    # Diff mode thresholds.
-    diff_threshold: float = 0.08
+    # Diff mode thresholds (0.11 filters H.264 compression jitter on static high-contrast text).
+    diff_threshold: float = 0.11
     global_pan_ratio: float = 0.55
 
     # Resize frame width if larger than max_width (None or <=0 disables resizing).
@@ -347,51 +347,52 @@ def _compose_diff_mode(
     t0 = np.asarray(t0_img, dtype=np.float32)
     t1 = np.asarray(t1_img, dtype=np.float32)
 
-    # Vivid, unmistakable temporal trail palettes:
-    # - t-1 (previous): soft violet/purple
-    # - t-2 (oldest): cool cyan + gentle blur
-    t1_violet = _apply_tint(t1, (1.12, 0.70, 1.24), (12.0, 0.0, 18.0))
+    # Tasteful, high-contrast temporal trail palettes (tuned to avoid neon wash):
+    # - t-1 (previous): restrained soft violet
+    # - t-2 (oldest): crisp cool cyan + gentle blur
+    t1_violet = _apply_tint(t1, (1.06, 0.82, 1.14), (6.0, 0.0, 10.0))
     if t2_img is not None:
         blur_r = cfg.blur_radii[2] if len(cfg.blur_radii) > 2 else 1.2
         t2_blurred = t2_img.filter(ImageFilter.GaussianBlur(radius=blur_r)) if blur_r > 0 else t2_img
         t2 = np.asarray(t2_blurred, dtype=np.float32)
-        t2_cyan = _apply_tint(t2, (0.48, 1.02, 1.28), (0.0, 12.0, 24.0))
+        t2_cyan = _apply_tint(t2, (0.58, 1.00, 1.20), (0.0, 8.0, 16.0))
     else:
         t2 = None
         t2_cyan = None
 
-    # Full-frame camera pan fallback: keep newest subject strong (72%) + colored trailing layers.
+    # Full-frame camera pan fallback: keep newest subject strong (74%) + restrained colored trails.
     if pan_ratio >= cfg.global_pan_ratio:
         if t2_cyan is not None:
-            out = t0 * 0.72 + t1_violet * 0.18 + t2_cyan * 0.10
+            out = t0 * 0.74 + t1_violet * 0.16 + t2_cyan * 0.10
         else:
-            out = t0 * 0.78 + t1_violet * 0.22
+            out = t0 * 0.80 + t1_violet * 0.20
         return Image.fromarray(np.clip(np.rint(out), 0, 255).astype(np.uint8), mode="RGB")
 
     # Local motion mode: keep static background & newest subject 100% solid sharp!
     canvas = t0.copy()
-    diff_10 = np.max(np.abs(t1 - t0), axis=2) / 255.0
+    # Use RGB-mean diff so H.264 chroma subsampling jitter on static bright text never bleeds.
+    diff_10 = np.mean(np.abs(t1 - t0), axis=2) / 255.0
 
     if t2 is not None and t2_cyan is not None:
-        diff_21 = np.max(np.abs(t2 - t1), axis=2) / 255.0
+        diff_21 = np.mean(np.abs(t2 - t1), axis=2) / 255.0
 
         # Where object WAS at t-2 (moved away between t-2 and t-1, and not covered by t0 arrival).
         raw_old = ((diff_21 > cfg.diff_threshold) & (diff_10 <= cfg.diff_threshold * 1.15)).astype(
             np.float32
         )
-        alpha_old = (_feather_mask(raw_old, radius=1.6) * 0.52)[..., None]
+        alpha_old = (_feather_mask(raw_old, radius=1.6) * 0.42)[..., None]
         canvas = canvas * (1.0 - alpha_old) + t2_cyan * alpha_old
 
         # Where object WAS at t-1 (differs from both t-2 and t0).
         raw_mid = ((diff_21 > cfg.diff_threshold) & (diff_10 > cfg.diff_threshold)).astype(
             np.float32
         )
-        alpha_mid = (_feather_mask(raw_mid, radius=1.2) * 0.58)[..., None]
+        alpha_mid = (_feather_mask(raw_mid, radius=1.2) * 0.40)[..., None]
         canvas = canvas * (1.0 - alpha_mid) + t1_violet * alpha_mid
     else:
         # Only 2 frames available: paint soft violet trail where pixels changed.
         raw_mid = (diff_10 > cfg.diff_threshold).astype(np.float32)
-        alpha_mid = (_feather_mask(raw_mid, radius=1.2) * 0.42)[..., None]
+        alpha_mid = (_feather_mask(raw_mid, radius=1.2) * 0.34)[..., None]
         canvas = canvas * (1.0 - alpha_mid) + t1_violet * alpha_mid
 
     return Image.fromarray(np.clip(np.rint(canvas), 0, 255).astype(np.uint8), mode="RGB")
