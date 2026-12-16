@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ghost-vision"
+version = "0.1.0"
+description = "3-frame temporal motion-ghosting preprocessor and MCP plugin for Vision-Language Models (VLMs)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+keywords = ["vlm", "video", "vision", "mcp", "ai", "motion", "onion-skin"]
+dependencies = [
+    "pillow>=10.0.0",
+    "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.0.0"]
+screen = ["mss>=9.0.0"]
+all = ["mcp>=1.0.0", "mss>=9.0.0"]
+
+[project.scripts]
+ghost-vision = "ghost_vision.cli:main"
+ghost-vision-mcp = "ghost_vision.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ghost_vision*"]
