@@ -1,53 +1,110 @@
-"""Core 3-frame temporal motion-ghosting compositor.
+"""Core temporal motion-ghosting compositor (Ghost Vision v0.2.0).
 
-Encodes short-horizon motion (direction, trajectory, speed) into a single static
-image by blending consecutive frames with decaying opacity and increasing blur:
-- Top layer (55%, sharp): current / newest frame ("新来的")
-- Middle layer (30%, slight blur): previous frame ("还在的")
-- Bottom layer (15%, blurred): oldest frame ("走掉的")
+Supports:
+1. Motion-Diff Trail mode (`mode="diff"`, default in v0.2):
+   - Keeps static background/UI and the newest moving subject crisp and solid.
+   - Paints vivid cool-cyan (t-2) -> soft-violet (t-1) -> 100% solid (t0) trails
+     on genuinely moving regions, with automatic crisp fallback for full-frame camera pans.
+2. Classic Blend mode (`mode="blend"`):
+   - Weighted alpha-blending (default 55% / 30% / 15%) with oldest-layer blur & optional tint.
+3. 3-Tier Adaptive Routing (`adaptive=True`):
+   - Static scene -> 100% pure crisp latest frame
+   - Continuous motion -> Ghost trail (diff or blend)
+   - Hard scene cut / extreme whip-pan -> 1x3 horizontal contact strip [t-2 | t-1 | t0]
+4. Fast (~1-2ms) 2D FFT phase-correlation motion hint (`MotionAnalysis`).
 """
 
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Sequence
+from typing import Literal, Sequence
 
 import numpy as np
 from PIL import Image, ImageFilter
 
 VLM_SYSTEM_PROMPT_ZH = (
-    "你看到的图片经过了「三帧时序残影（Ghost Vision）」叠加处理，用来在单张图里表达连续动作：\n"
-    "- 最清晰、最实的主体（权重 55%）是「当前最新帧」（新来的）；\n"
-    "- 半透明的中层（权重 30%）是「上一瞬间」（还在的）；\n"
-    "- 最淡且带有虚化的底层残影（权重 15%）是「更早的位置」（走掉的）。\n"
-    "请顺着「虚化残影 -> 半透明 -> 清晰实体」的方向来判断物体移动轨迹、视角转向或动作变化，不要把残影误判成多个独立物体。"
+    "你看到的图片经过了「Ghost Vision 2.0 三帧时序残影」处理，用来在单张图里表达连续动作：\n"
+    "- 画面主体与静止背景（UI/文字）保持 100% 清晰实色，代表「当前最新帧」（新来的）；\n"
+    "- 运动物体的尾迹按时间由远到近呈现「淡青色虚影（最旧 t-2）→ 淡紫色半影（上一瞬 t-1）→ 清晰实色本体（现在 t0）」；\n"
+    "- 若遇到硬切镜头或剧烈跳变，画面会自动切换为「左→中→右 1×3 横排三连格」；\n"
+    "- 如附带 motion_hint 字段，请结合其中的数学位移方向一起判断，不要把残影误判成多个独立物体。"
 )
 
 VLM_SYSTEM_PROMPT_EN = (
-    "This image uses 3-frame temporal motion-ghosting (Ghost Vision) to encode motion into a single frame:\n"
-    "- Sharpest, most solid layer (55%): current / newest frame (present);\n"
-    "- Semi-transparent middle layer (30%): previous moment;\n"
-    "- Faintest, blurred ghost layer (15%): oldest position (past).\n"
-    "Read motion direction and trajectory from blurred ghost -> middle -> sharp solid. "
-    "Do not treat ghost trails as separate duplicate objects."
+    "This image was processed by Ghost Vision 2.0 to encode short-horizon motion into a single frame:\n"
+    "- Static background/UI and the current moving subject stay sharp and solid (present, t0);\n"
+    "- Moving trails progress chronologically: cool-cyan blurred ghost (oldest t-2) -> "
+    "soft-violet semi-ghost (previous t-1) -> solid crisp subject (now t0);\n"
+    "- On hard scene cuts or extreme whip-pans, it automatically switches to a left-to-right 1x3 strip;\n"
+    "- Combine visual trails with any provided `motion_hint` text, and do not treat trails as duplicate objects."
 )
+
+GhostMode = Literal["diff", "blend"]
+
+
+@dataclass
+class MotionAnalysis:
+    """Lightweight mathematical motion summary computed from consecutive frames."""
+
+    change_intensity: float
+    dx_pct: float
+    dy_pct: float
+    pan_ratio: float
+    static_regions: list[str] = field(default_factory=list)
+    active_regions: list[str] = field(default_factory=list)
+    hint: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "change_intensity": round(self.change_intensity, 4),
+            "dx_pct": round(self.dx_pct, 2),
+            "dy_pct": round(self.dy_pct, 2),
+            "pan_ratio": round(self.pan_ratio, 3),
+            "static_regions": self.static_regions,
+            "active_regions": self.active_regions,
+            "hint": self.hint,
+        }
+
+
+@dataclass
+class GhostFrameResult:
+    """Composed image plus adaptive routing and motion analysis metadata."""
+
+    image: Image.Image
+    mode_used: str
+    scene_cut: bool
+    motion: MotionAnalysis
 
 
 @dataclass
 class GhostConfig:
     """Configuration for temporal motion-ghosting."""
 
-    # Weights ordered from NEWEST to OLDEST (default: 55% / 30% / 15%).
+    # Compositing mode: "diff" (v0.2 crisp subject + cyan/violet trails) or "blend" (55/30/15).
+    mode: GhostMode = "diff"
+    # Enable 3-tier adaptive routing (static -> pure frame, cut -> 1x3 strip, normal -> ghost).
+    adaptive: bool = True
+    # Mean abs diff below which frames are treated as static (returns 100% pure latest frame).
+    static_threshold: float = 0.015
+    # Mean abs diff above which a hard scene cut / extreme whip-pan is detected.
+    scene_cut_threshold: float = 0.32
+    # In adaptive mode, emit a 1x3 horizontal strip on hard cuts instead of dropping history.
+    strip_on_scene_cut: bool = True
+
+    # Classic blend mode weights ordered NEWEST -> OLDEST (default: 55% / 30% / 15%).
     weights: tuple[float, ...] = (0.55, 0.30, 0.15)
-    # Gaussian blur radius ordered from NEWEST to OLDEST (only softly blur the oldest ghost).
+    # Gaussian blur radius ordered NEWEST -> OLDEST (only softly blur oldest ghost by default).
     blur_radii: tuple[float, ...] = (0.0, 0.0, 1.2)
-    # Optional RGB gain & additive lift applied to the oldest frame (gentle cool shift).
+    # Optional RGB gain & additive lift applied to oldest frame in "blend" mode.
     enable_tint: bool = False
     oldest_tint_rgb: tuple[float, float, float] = (0.92, 1.0, 1.12)
     oldest_tint_offset: tuple[float, float, float] = (0.0, 0.0, 6.0)
-    # Mean absolute normalized pixel difference [0, 1] above which a hard scene cut is triggered.
-    scene_cut_threshold: float = 0.32
+
+    # Diff mode thresholds.
+    diff_threshold: float = 0.08
+    global_pan_ratio: float = 0.55
+
     # Resize frame width if larger than max_width (None or <=0 disables resizing).
     max_width: int | None = 960
     # Output image encoding settings.
@@ -55,10 +112,11 @@ class GhostConfig:
     jpeg_quality: int = 85
 
     def __post_init__(self) -> None:
+        if self.mode not in ("diff", "blend"):
+            raise ValueError(f"Unsupported mode: {self.mode!r}. Expected 'diff' or 'blend'.")
         if not self.weights or any(w < 0 for w in self.weights) or sum(self.weights) <= 0:
             raise ValueError("weights must contain non-negative numbers with a positive sum.")
         if len(self.blur_radii) < len(self.weights):
-            # Pad missing blur radii with the last specified value.
             last_blur = self.blur_radii[-1] if self.blur_radii else 0.0
             self.blur_radii = tuple(self.blur_radii) + (last_blur,) * (
                 len(self.weights) - len(self.blur_radii)
@@ -96,47 +154,176 @@ def _apply_tint(
     return np.clip(arr * gain + offset, 0.0, 255.0)
 
 
-def compose_ghost_frame(
-    frames_chronological: Sequence[Image.Image],
-    config: GhostConfig | None = None,
-) -> Image.Image:
-    """Compose a single motion-ghosted image from frames ordered oldest -> newest.
+def _phase_correlation_shift(prev_gray: np.ndarray, curr_gray: np.ndarray) -> tuple[float, float]:
+    """Estimate global (dx, dy) pixel shift from prev -> curr via 2D FFT phase correlation.
 
-    Args:
-        frames_chronological: Sequence of PIL Images from oldest to newest.
-            Only the last `config.window_size` frames are used.
-        config: Optional GhostConfig; uses default 55/30/15 3-frame setup if omitted.
-
-    Returns:
-        Composed RGB PIL Image.
+    Positive dx means image content moved RIGHT (camera likely panned LEFT).
+    Positive dy means image content moved DOWN (camera likely tilted UP).
     """
-    if not frames_chronological:
-        raise ValueError("frames_chronological must contain at least one image.")
+    h, w = prev_gray.shape
+    # Remove DC mean and apply Hanning window to avoid border wrap-around artifacts.
+    wy = np.hanning(h).astype(np.float32)
+    wx = np.hanning(w).astype(np.float32)
+    window = np.outer(wy, wx)
 
+    a = (prev_gray - float(np.mean(prev_gray))) * window
+    b = (curr_gray - float(np.mean(curr_gray))) * window
+
+    fa = np.fft.rfft2(a)
+    fb = np.fft.rfft2(b)
+    cross = fb * np.conj(fa)
+    mag = np.abs(cross)
+    # Regularize denominator to stay numerically stable on flat frames.
+    r = cross / (mag + 1e-6)
+    corr = np.fft.irfft2(r, s=(h, w))
+
+    peak_idx = int(np.argmax(corr))
+    py, px = divmod(peak_idx, w)
+    dx = float(px - w) if px > w // 2 else float(px)
+    dy = float(py - h) if py > h // 2 else float(py)
+    return dx, dy
+
+
+def analyze_motion(
+    prev_img: Image.Image,
+    curr_img: Image.Image,
+    config: GhostConfig | None = None,
+) -> MotionAnalysis:
+    """Compute a ~1-2ms mathematical motion summary between two consecutive frames."""
     cfg = config or GhostConfig()
-    recent = list(frames_chronological[-cfg.window_size :])
-    # Reverse so index 0 is newest (matches cfg.weights & cfg.blur_radii).
-    newest_first = list(reversed(recent))
+    thumb_w, thumb_h = 64, 36
+    p_rgb = np.asarray(
+        prev_img.resize((thumb_w, thumb_h), Image.Resampling.BILINEAR), dtype=np.float32
+    )
+    c_rgb = np.asarray(
+        curr_img.resize((thumb_w, thumb_h), Image.Resampling.BILINEAR), dtype=np.float32
+    )
 
-    prepared = [_prepare_frame(f, cfg.max_width) for f in newest_first]
-    target_size = prepared[0].size
-    # Ensure identical dimensions in case caller passed mismatched image sizes.
-    aligned = [
-        img if img.size == target_size else img.resize(target_size, Image.Resampling.LANCZOS)
-        for img in prepared
-    ]
+    diff_map = np.mean(np.abs(c_rgb - p_rgb), axis=2) / 255.0
+    change_intensity = float(np.mean(diff_map))
+    pan_ratio = float(np.mean(diff_map > cfg.diff_threshold))
 
-    active_weights = np.asarray(cfg.weights[: len(aligned)], dtype=np.float32)
+    # Quadrant activity analysis.
+    mh, mw = thumb_h // 2, thumb_w // 2
+    quads = {
+        "左上": float(np.mean(diff_map[:mh, :mw])),
+        "右上": float(np.mean(diff_map[:mh, mw:])),
+        "左下": float(np.mean(diff_map[mh:, :mw])),
+        "右下": float(np.mean(diff_map[mh:, mw:])),
+    }
+    static_regions = [name for name, val in quads.items() if val < cfg.static_threshold]
+    active_regions = [
+        name for name, val in sorted(quads.items(), key=lambda kv: kv[1], reverse=True)
+        if val >= cfg.static_threshold
+    ][:2]
+
+    if change_intensity < cfg.static_threshold:
+        return MotionAnalysis(
+            change_intensity=change_intensity,
+            dx_pct=0.0,
+            dy_pct=0.0,
+            pan_ratio=pan_ratio,
+            static_regions=list(quads.keys()),
+            active_regions=[],
+            hint=f"画面基本静止，变化强度 {change_intensity:.3f}",
+        )
+
+    if change_intensity >= cfg.scene_cut_threshold:
+        mode_note = "，已自动切换 1x3 横排三连格" if (cfg.adaptive and cfg.strip_on_scene_cut) else ""
+        return MotionAnalysis(
+            change_intensity=change_intensity,
+            dx_pct=0.0,
+            dy_pct=0.0,
+            pan_ratio=pan_ratio,
+            static_regions=static_regions,
+            active_regions=active_regions,
+            hint=f"检测到硬切镜或剧烈跳变（变化强度 {change_intensity:.2f}）{mode_note}",
+        )
+
+    p_gray = 0.299 * p_rgb[..., 0] + 0.587 * p_rgb[..., 1] + 0.114 * p_rgb[..., 2]
+    c_gray = 0.299 * c_rgb[..., 0] + 0.587 * c_rgb[..., 1] + 0.114 * c_rgb[..., 2]
+    dx, dy = _phase_correlation_shift(p_gray, c_gray)
+    dx_pct = (dx / float(thumb_w)) * 100.0
+    dy_pct = (dy / float(thumb_h)) * 100.0
+
+    parts: list[str] = []
+    if abs(dx_pct) >= 1.5 or abs(dy_pct) >= 1.5:
+        dir_bits: list[str] = []
+        cam_bits: list[str] = []
+        if dx_pct <= -1.5:
+            dir_bits.append("向左")
+            cam_bits.append("视角右转")
+        elif dx_pct >= 1.5:
+            dir_bits.append("向右")
+            cam_bits.append("视角左转")
+        if dy_pct <= -1.5:
+            dir_bits.append("向上")
+            cam_bits.append("视角下低")
+        elif dy_pct >= 1.5:
+            dir_bits.append("向下")
+            cam_bits.append("视角上抬")
+        prefix = "整体画面" if pan_ratio >= 0.35 else "主要目标"
+        cam_hint = f"（疑似{'/'.join(cam_bits)}）" if pan_ratio >= 0.35 else ""
+        parts.append(f"{prefix}{''.join(dir_bits)}移动{cam_hint}")
+    else:
+        if active_regions:
+            parts.append(f"局部变化集中在{'/'.join(active_regions)}")
+        else:
+            parts.append("画面存在轻微局部变化")
+
+    if static_regions and len(static_regions) < 4:
+        parts.append(f"{'/'.join(static_regions)}区域静止")
+    parts.append(f"变化强度 {change_intensity:.2f}")
+
+    return MotionAnalysis(
+        change_intensity=change_intensity,
+        dx_pct=dx_pct,
+        dy_pct=dy_pct,
+        pan_ratio=pan_ratio,
+        static_regions=static_regions,
+        active_regions=active_regions,
+        hint="，".join(parts),
+    )
+
+
+def _make_horizontal_strip(frames_chronological: Sequence[Image.Image], max_width: int | None) -> Image.Image:
+    """Compose up to 3 chronological frames into a left-to-right 1x3 contact strip."""
+    imgs = list(frames_chronological[-3:])
+    n = len(imgs)
+    divider = 2
+    target_total_w = max_width if (max_width and max_width > 0) else imgs[-1].width
+    tile_w = max(32, (target_total_w - divider * (n - 1)) // n)
+    aspect = imgs[-1].height / float(max(1, imgs[-1].width))
+    tile_h = max(32, int(round(tile_w * aspect)))
+
+    canvas_w = tile_w * n + divider * (n - 1)
+    canvas = Image.new("RGB", (canvas_w, tile_h), (24, 24, 28))
+    for i, im in enumerate(imgs):
+        resized = im.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+        canvas.paste(resized, (i * (tile_w + divider), 0))
+    return canvas
+
+
+def _feather_mask(mask: np.ndarray, radius: float = 1.5) -> np.ndarray:
+    """Smooth a [0, 1] float32 mask using PIL GaussianBlur for clean trail edges."""
+    u8 = np.clip(mask * 255.0, 0, 255).astype(np.uint8)
+    blurred = Image.fromarray(u8, mode="L").filter(ImageFilter.GaussianBlur(radius=radius))
+    return np.asarray(blurred, dtype=np.float32) / 255.0
+
+
+def _compose_blend_mode(aligned_newest_first: Sequence[Image.Image], cfg: GhostConfig) -> Image.Image:
+    target_size = aligned_newest_first[0].size
+    active_weights = np.asarray(cfg.weights[: len(aligned_newest_first)], dtype=np.float32)
     active_weights = active_weights / np.sum(active_weights)
 
     acc = np.zeros((target_size[1], target_size[0], 3), dtype=np.float32)
-    oldest_idx = len(aligned) - 1
+    oldest_idx = len(aligned_newest_first) - 1
 
-    for idx, img in enumerate(aligned):
+    for idx, img in enumerate(aligned_newest_first):
         blur_r = cfg.blur_radii[idx]
         layer_img = img.filter(ImageFilter.GaussianBlur(radius=blur_r)) if blur_r > 0 else img
         arr = np.asarray(layer_img, dtype=np.float32)
-        if cfg.enable_tint and idx == oldest_idx and len(aligned) > 1:
+        if cfg.enable_tint and idx == oldest_idx and len(aligned_newest_first) > 1:
             arr = _apply_tint(arr, cfg.oldest_tint_rgb, cfg.oldest_tint_offset)
         acc += arr * active_weights[idx]
 
@@ -144,9 +331,163 @@ def compose_ghost_frame(
     return Image.fromarray(out, mode="RGB")
 
 
+def _compose_diff_mode(
+    aligned_newest_first: Sequence[Image.Image],
+    cfg: GhostConfig,
+    pan_ratio: float,
+) -> Image.Image:
+    """Compose crisp solid newest frame + vivid cyan (t-2) / violet (t-1) motion trails."""
+    if len(aligned_newest_first) == 1:
+        return aligned_newest_first[0].copy()
+
+    t0_img = aligned_newest_first[0]
+    t1_img = aligned_newest_first[1]
+    t2_img = aligned_newest_first[2] if len(aligned_newest_first) >= 3 else None
+
+    t0 = np.asarray(t0_img, dtype=np.float32)
+    t1 = np.asarray(t1_img, dtype=np.float32)
+
+    # Vivid, unmistakable temporal trail palettes:
+    # - t-1 (previous): soft violet/purple
+    # - t-2 (oldest): cool cyan + gentle blur
+    t1_violet = _apply_tint(t1, (1.12, 0.70, 1.24), (12.0, 0.0, 18.0))
+    if t2_img is not None:
+        blur_r = cfg.blur_radii[2] if len(cfg.blur_radii) > 2 else 1.2
+        t2_blurred = t2_img.filter(ImageFilter.GaussianBlur(radius=blur_r)) if blur_r > 0 else t2_img
+        t2 = np.asarray(t2_blurred, dtype=np.float32)
+        t2_cyan = _apply_tint(t2, (0.48, 1.02, 1.28), (0.0, 12.0, 24.0))
+    else:
+        t2 = None
+        t2_cyan = None
+
+    # Full-frame camera pan fallback: keep newest subject strong (72%) + colored trailing layers.
+    if pan_ratio >= cfg.global_pan_ratio:
+        if t2_cyan is not None:
+            out = t0 * 0.72 + t1_violet * 0.18 + t2_cyan * 0.10
+        else:
+            out = t0 * 0.78 + t1_violet * 0.22
+        return Image.fromarray(np.clip(np.rint(out), 0, 255).astype(np.uint8), mode="RGB")
+
+    # Local motion mode: keep static background & newest subject 100% solid sharp!
+    canvas = t0.copy()
+    diff_10 = np.max(np.abs(t1 - t0), axis=2) / 255.0
+
+    if t2 is not None and t2_cyan is not None:
+        diff_21 = np.max(np.abs(t2 - t1), axis=2) / 255.0
+
+        # Where object WAS at t-2 (moved away between t-2 and t-1, and not covered by t0 arrival).
+        raw_old = ((diff_21 > cfg.diff_threshold) & (diff_10 <= cfg.diff_threshold * 1.15)).astype(
+            np.float32
+        )
+        alpha_old = (_feather_mask(raw_old, radius=1.6) * 0.52)[..., None]
+        canvas = canvas * (1.0 - alpha_old) + t2_cyan * alpha_old
+
+        # Where object WAS at t-1 (differs from both t-2 and t0).
+        raw_mid = ((diff_21 > cfg.diff_threshold) & (diff_10 > cfg.diff_threshold)).astype(
+            np.float32
+        )
+        alpha_mid = (_feather_mask(raw_mid, radius=1.2) * 0.58)[..., None]
+        canvas = canvas * (1.0 - alpha_mid) + t1_violet * alpha_mid
+    else:
+        # Only 2 frames available: paint soft violet trail where pixels changed.
+        raw_mid = (diff_10 > cfg.diff_threshold).astype(np.float32)
+        alpha_mid = (_feather_mask(raw_mid, radius=1.2) * 0.42)[..., None]
+        canvas = canvas * (1.0 - alpha_mid) + t1_violet * alpha_mid
+
+    return Image.fromarray(np.clip(np.rint(canvas), 0, 255).astype(np.uint8), mode="RGB")
+
+
+def compose_ghost_result(
+    frames_chronological: Sequence[Image.Image],
+    config: GhostConfig | None = None,
+) -> GhostFrameResult:
+    """Compose a motion-ghosted image with adaptive mode selection and motion_hint."""
+    if not frames_chronological:
+        raise ValueError("frames_chronological must contain at least one image.")
+
+    cfg = config or GhostConfig()
+    recent = list(frames_chronological[-cfg.window_size :])
+    prepared_chrono = [_prepare_frame(f, cfg.max_width) for f in recent]
+    target_size = prepared_chrono[-1].size
+    aligned_chrono = [
+        img if img.size == target_size else img.resize(target_size, Image.Resampling.LANCZOS)
+        for img in prepared_chrono
+    ]
+
+    if len(aligned_chrono) == 1:
+        motion = MotionAnalysis(
+            change_intensity=0.0,
+            dx_pct=0.0,
+            dy_pct=0.0,
+            pan_ratio=0.0,
+            static_regions=["左上", "右上", "左下", "右下"],
+            active_regions=[],
+            hint="单帧输入，无时序变化",
+        )
+        return GhostFrameResult(
+            image=aligned_chrono[0].copy(),
+            mode_used="single",
+            scene_cut=False,
+            motion=motion,
+        )
+
+    motion = analyze_motion(aligned_chrono[-2], aligned_chrono[-1], config=cfg)
+    scene_cut = motion.change_intensity >= cfg.scene_cut_threshold
+
+    if cfg.adaptive:
+        if motion.change_intensity < cfg.static_threshold:
+            return GhostFrameResult(
+                image=aligned_chrono[-1].copy(),
+                mode_used="static",
+                scene_cut=False,
+                motion=motion,
+            )
+        if scene_cut:
+            if cfg.strip_on_scene_cut:
+                strip = _make_horizontal_strip(aligned_chrono, cfg.max_width)
+                return GhostFrameResult(
+                    image=strip,
+                    mode_used="strip_1x3",
+                    scene_cut=True,
+                    motion=motion,
+                )
+            return GhostFrameResult(
+                image=aligned_chrono[-1].copy(),
+                mode_used="scene_cut_single",
+                scene_cut=True,
+                motion=motion,
+            )
+
+    newest_first = list(reversed(aligned_chrono))
+    if cfg.mode == "diff":
+        img = _compose_diff_mode(newest_first, cfg, pan_ratio=motion.pan_ratio)
+        return GhostFrameResult(
+            image=img,
+            mode_used="ghost_diff",
+            scene_cut=scene_cut,
+            motion=motion,
+        )
+
+    img = _compose_blend_mode(newest_first, cfg)
+    return GhostFrameResult(
+        image=img,
+        mode_used="ghost_blend",
+        scene_cut=scene_cut,
+        motion=motion,
+    )
+
+
+def compose_ghost_frame(
+    frames_chronological: Sequence[Image.Image],
+    config: GhostConfig | None = None,
+) -> Image.Image:
+    """Compose a single motion-ghosted image from frames ordered oldest -> newest."""
+    return compose_ghost_result(frames_chronological, config=config).image
+
+
 @dataclass
 class GhostCompositor:
-    """Stateful streaming compositor with automatic hard scene-cut reset."""
+    """Stateful streaming compositor with adaptive routing and scene-cut handling."""
 
     config: GhostConfig = field(default_factory=GhostConfig)
     _buffer: deque[Image.Image] = field(default_factory=deque, init=False, repr=False)
@@ -157,8 +498,8 @@ class GhostCompositor:
         self._buffer.clear()
         self._last_arr = None
 
-    def push(self, frame: Image.Image) -> tuple[Image.Image, bool]:
-        """Push a new chronological frame and return (ghosted_image, scene_cut_detected)."""
+    def push_with_meta(self, frame: Image.Image) -> GhostFrameResult:
+        """Push a new chronological frame and return full GhostFrameResult."""
         prepared = _prepare_frame(frame, self.config.max_width)
         curr_arr = np.asarray(prepared, dtype=np.float32)
 
@@ -166,25 +507,48 @@ class GhostCompositor:
         if self._last_arr is not None:
             diff = _frame_diff(self._last_arr, curr_arr)
             if diff >= self.config.scene_cut_threshold:
-                self.reset()
                 scene_cut = True
 
+        # Keep previous frames when emitting a 1x3 strip on scene cut, then reset for subsequent frames.
         self._buffer.append(prepared)
         while len(self._buffer) > self.config.window_size:
             self._buffer.popleft()
-        self._last_arr = curr_arr
 
-        # Already resized, so avoid double-resizing inside compose_ghost_frame.
         no_resize_cfg = GhostConfig(
+            mode=self.config.mode,
+            adaptive=self.config.adaptive,
+            static_threshold=self.config.static_threshold,
+            scene_cut_threshold=self.config.scene_cut_threshold,
+            strip_on_scene_cut=self.config.strip_on_scene_cut,
             weights=self.config.weights,
             blur_radii=self.config.blur_radii,
             enable_tint=self.config.enable_tint,
             oldest_tint_rgb=self.config.oldest_tint_rgb,
             oldest_tint_offset=self.config.oldest_tint_offset,
-            scene_cut_threshold=self.config.scene_cut_threshold,
+            diff_threshold=self.config.diff_threshold,
+            global_pan_ratio=self.config.global_pan_ratio,
             max_width=None,
             output_format=self.config.output_format,
             jpeg_quality=self.config.jpeg_quality,
         )
-        composed = compose_ghost_frame(list(self._buffer), config=no_resize_cfg)
-        return composed, scene_cut
+
+        if scene_cut and not (self.config.adaptive and self.config.strip_on_scene_cut):
+            # Non-strip mode: drop stale history immediately before composing.
+            self._buffer.clear()
+            self._buffer.append(prepared)
+
+        result = compose_ghost_result(list(self._buffer), config=no_resize_cfg)
+        result.scene_cut = scene_cut or result.scene_cut
+
+        if scene_cut:
+            # Reset history after emitting the cut frame so next frame starts clean on the new scene.
+            self._buffer.clear()
+            self._buffer.append(prepared)
+
+        self._last_arr = curr_arr
+        return result
+
+    def push(self, frame: Image.Image) -> tuple[Image.Image, bool]:
+        """Push a new chronological frame and return (ghosted_image, scene_cut_detected)."""
+        res = self.push_with_meta(frame)
+        return res.image, res.scene_cut

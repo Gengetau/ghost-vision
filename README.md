@@ -1,25 +1,33 @@
-# Ghost Vision（三帧时序残影视觉插件）
+# Ghost Vision v0.2.0（三帧时序残影视觉插件）
 
 让只能看静态图的视觉大模型（VLM），用**单张图的 Token 成本**读懂连续动作、视角转向与运动轨迹。
 
 ## 效果对比（VRChat 3D 视角实测）
 
-| 普通单帧抽图（看不出是否在动） | Ghost Vision 三帧残影（55% / 30% / 15%） |
+| 普通单帧抽图（看不出是否在动） | Ghost Vision 三帧残影 |
 | :---: | :---: |
 | ![普通单帧](assets/demo_single_frame.png) | ![三帧时序残影](assets/demo_ghost_3frame.png) |
 | 模型只知道「画面里有个角色站在大厅」，无法判断镜头有没有转、往哪边转。 | 虚化残影在右、清晰主体在左——模型单看这一张图就能读出「画面整体向左平移（视角正在向右转）」。 |
 
-## 核心原理
+---
 
-大多数 AI 看视频或看屏幕时，本质是低帧率抽单张图（或者抽帧 + 字幕），相邻两帧之间的动作轨迹会被直接丢掉；如果硬塞多张独立截图，视觉 Token 消耗又会翻倍。
+## v0.2.0 核心升级
 
-**Ghost Vision** 采用经过实测验证的三层洋葱皮时序残影叠加：
-
-- **最顶层（55%，清晰锐利）**：当前最新帧——「新来的」
-- **中间层（30%，保持清晰）**：上一瞬间——「还在的」
-- **最底层（15%，轻度虚化 / 可选冷色微偏）**：更早的位置——「走掉的」
-
-把时间顺序压缩进单张图的透明度与清晰度梯度里，模型顺着「虚化残影 → 半透明 → 清晰实体」就能直接读出方向矢量（例如“视角往左转”、“球往下掉→碰地→弹起来”），同时内置**硬切镜头自动重置（Scene-Cut Reset）**，切换场景时不会把两个不相关的画面糊在一起。
+1. **差分实色本体 + 青紫残影（`--mode diff`，默认）**：
+   - 静止背景、UI 文字以及**最新帧运动本体保持 100% 实色锐利**，不再把主体压成半透明灰影；
+   - 只在真正发生位移的尾迹区域染出高辨识度时序轨迹：**「淡青色虚影（t-2）→ 淡紫色半影（t-1）→ 100% 实色本体（t0）」**；
+   - 遇到大范围全屏转视角时自动切换为克制强主体混叠，不糊成一团。（依然保留 `--mode blend` 经典 55/30/15 模式。）
+2. **三档自适应路由（默认开启）**：
+   - **静止画面**（像素差 `< 0.015`）→ 直接输出 100% 纯净原图；
+   - **连续运动** → 输出 Ghost Vision 残影图；
+   - **硬切镜头 / 极速甩枪**（像素差 `>= 0.32`）→ 自动拼成 **1×3 横排三连格**，同样只花 1 张图 Token，却完整保住切镜前后的线索。
+3. **2 毫秒数学方向锚点（`motion_hint`）**：
+   - 内部基于 2D FFT 相位相关在 ~1–2ms 内算出平移方向、变化强度与静止象限，随 JSON 一并吐出（如 `整体画面向左移动（疑似视角右转），右上区域静止，变化强度 0.14`），彻底治好 VLM 偶尔左右说反的老毛病。
+4. **MCP 1.x / 2.x 双兼容 + 一轮直接回图（`ImageContent`）**：
+   - 同时兼容新版 `mcp 2.x`（`MCPServer`）与旧版 `mcp 1.x`（`FastMCP`）；
+   - `ghost_capture_screen` 和 `ghost_from_images` 默认直接随结果返回 Base64 图片本体，AI **一次工具调用直接睁眼看屏**，省去二次 `read_file` 延迟。
+5. **长视频可自定义抽帧策略（Fast-Seek / 区间切片 / 全量可选）**：
+   - 支持 `--max-frames` 自由指定采样点数、`--seek-mode auto|fast|full` 自由切换跳点抽帧或全量连续解码，还支持 `--start-sec` / `--end-sec` 只切视频里的指定时间段精细查看，不再写死固定帧数，也不会把长视频狂写几千张 PNG 塞爆硬盘。
 
 ---
 
@@ -39,10 +47,17 @@ pip install -e ".[all]"
 
 ## 命令行用法（CLI）
 
-### 1. 处理本地视频文件
-按每秒 8 帧（0.125s/帧，3 帧覆盖 0.25s 紧凑动作窗，转视角不易整屏拖糊）抽取并生成三帧残影图：
+### 1. 处理本地视频文件（可自由调采样点数、抽帧模式与时间区间）
 ```bash
-ghost-vision video demo.mp4 -o ./out_ghost --fps 8 --max-frames 12
+# 按需指定采样点数（自动长视频跳点抽帧）
+ghost-vision video demo.mp4 -o ./out_ghost --fps 8 --max-frames 24
+
+# 只要 01:10 ~ 01:25 这 15 秒全量连续解码
+ghost-vision video demo.mp4 -o ./out_ghost --seek-mode full --start-sec 70 --end-sec 85
+```
+想切回经典 `55% / 30% / 15%` 混叠模式：
+```bash
+ghost-vision video demo.mp4 -o ./out_ghost --mode blend --tint --fps 8 --max-frames 12
 ```
 
 ### 2. 手动合并 3 张顺序截图（旧 → 新）
@@ -51,11 +66,9 @@ ghost-vision images frame_1.png frame_2.png frame_3.png -o ghost.jpg
 ```
 
 ### 3. 实时抓取屏幕连拍（适合 VRChat / 游戏陪玩 / 桌面伴侣）
-间隔 0.25 秒连抓 3 帧，瞬间合成一张带运动残影的图：
 ```bash
 ghost-vision screen -o live_ghost.jpg --interval 0.25 --monitor 1
 ```
-可选加上 `--tint` 给最底层旧帧增加微弱冷蓝偏色，方便在纯色或高重复纹理画面里区分来路与去路。
 
 ### 4. 获取配套 VLM 提示词
 ```bash
@@ -79,9 +92,9 @@ ghost-vision prompt --lang zh
 ```
 
 提供 4 个工具：
-- `ghost_from_video`：视频抽帧并输出三帧残影序列
-- `ghost_from_images`：将多张按时间顺序排列的图合成为单张残影图
-- `ghost_capture_screen`：实时连拍屏幕 3 帧并输出单张残影图
+- `ghost_from_video`：视频抽帧并输出 Ghost Vision 2.0 序列与逐帧 `motion_hint`（长视频自动 Fast-Seek）
+- `ghost_from_images`：合并多张顺序图并直接返回 `ImageContent` + `motion_hint`
+- `ghost_capture_screen`：实时连拍屏幕 3 帧并一轮直接返回 `ImageContent` + `motion_hint`
 - `get_ghost_vision_prompt`：返回教模型理解残影层的系统提示词
 
 ---
@@ -90,33 +103,28 @@ ghost-vision prompt --lang zh
 
 ```python
 from PIL import Image
-from ghost_vision import GhostConfig, GhostCompositor, compose_ghost_frame
+from ghost_vision import GhostConfig, compose_ghost_result
 
-# 方式一：单次合成（顺序：最旧 -> 最新）
 frames = [Image.open("t0.png"), Image.open("t1.png"), Image.open("t2.png")]
-ghost = compose_ghost_frame(frames)
-ghost.save("ghost.jpg")
-
-# 方式二：流式推帧（带自动硬切重置）
-compositor = GhostCompositor(GhostConfig(weights=(0.55, 0.30, 0.15), enable_tint=False))
-for frame in frames:
-    img, is_scene_cut = compositor.push(frame)
+res = compose_ghost_result(frames, GhostConfig(mode="diff", adaptive=True))
+res.image.save("ghost.jpg")
+print(res.mode_used, res.motion.hint)
 ```
 
 ---
 
 ## 极简免安装脚本（Copy-Paste 版）
 
-如果你只想把核心逻辑直接抄进自己的项目、不想装包，看 [examples/minimal_3frame.py](examples/minimal_3frame.py)（40 行纯 Pillow + NumPy，直接跑目录里的 PNG 序列，支持 `--tint`）。
+如果你只想把经典三帧残影逻辑直接抄进自己的项目、不想装包，看 [examples/minimal_3frame.py](examples/minimal_3frame.py)（40 行纯 Pillow + NumPy，直接跑目录里的 PNG 序列，支持 `--tint`）。
 
 ---
 
 ## 附赠：给视觉大模型的提示词
 
 ```text
-你看到的图片经过了「三帧时序残影（Ghost Vision）」叠加处理，用来在单张图里表达连续动作：
-- 最清晰、最实的主体（权重 55%）是「当前最新帧」（新来的）；
-- 半透明的中层（权重 30%）是「上一瞬间」（还在的）；
-- 最淡且带有虚化的底层残影（权重 15%）是「更早的位置」（走掉的）。
-请顺着「虚化残影 -> 半透明 -> 清晰实体」的方向来判断物体移动轨迹、视角转向或动作变化，不要把残影误判成多个独立物体。
+你看到的图片经过了「Ghost Vision 2.0 三帧时序残影」处理，用来在单张图里表达连续动作：
+- 画面主体与静止背景（UI/文字）保持 100% 清晰实色，代表「当前最新帧」（新来的）；
+- 运动物体的尾迹按时间由远到近呈现「淡青色虚影（最旧 t-2）→ 淡紫色半影（上一瞬 t-1）→ 清晰实色本体（现在 t0）」；
+- 若遇到硬切镜头或剧烈跳变，画面会自动切换为「左→中→右 1×3 横排三连格」；
+- 如附带 motion_hint 字段，请结合其中的数学位移方向一起判断，不要把残影误判成多个独立物体。
 ```

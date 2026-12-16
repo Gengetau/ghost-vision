@@ -3,32 +3,33 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image
 
-from .core import GhostCompositor, GhostConfig
+from .core import GhostCompositor, GhostConfig, GhostFrameResult
 
 
-def capture_live_ghost(
+@dataclass
+class ScreenGhostResult:
+    """Result returned by live screen burst capture."""
+
+    output_path: str
+    mode_used: str
+    scene_cut: bool
+    motion_hint: str
+    motion_detail: dict
+
+
+def capture_live_ghost_result(
     output_path: str | Path,
     interval_sec: float = 0.25,
     monitor: int = 1,
     region: tuple[int, int, int, int] | None = None,
     config: GhostConfig | None = None,
-) -> tuple[str, bool]:
-    """Capture N consecutive screen frames and compose one motion-ghosted snapshot.
-
-    Args:
-        output_path: Destination image path.
-        interval_sec: Delay between captures in seconds (default 0.25s).
-        monitor: 1-based monitor index (used when `region` is None).
-        region: Optional (left, top, width, height) capture rectangle in screen pixels.
-        config: Optional GhostConfig (defaults to 3 frames: 55% / 30% / 15%).
-
-    Returns:
-        (saved_path, scene_cut_detected)
-    """
+) -> ScreenGhostResult:
+    """Capture N consecutive screen frames and compose one motion-ghosted snapshot with metadata."""
     try:
         import mss
     except ImportError as exc:
@@ -45,7 +46,7 @@ def capture_live_ghost(
     out.parent.mkdir(parents=True, exist_ok=True)
 
     any_cut = False
-    composed: Image.Image | None = None
+    last_res: GhostFrameResult | None = None
 
     with mss.mss() as sct:
         if region is not None:
@@ -62,8 +63,8 @@ def capture_live_ghost(
             t0 = time.perf_counter()
             raw = sct.grab(grab_area)
             img = Image.frombytes("RGB", raw.size, raw.rgb)
-            composed, is_cut = compositor.push(img)
-            any_cut = any_cut or is_cut
+            last_res = compositor.push_with_meta(img)
+            any_cut = any_cut or last_res.scene_cut
 
             if i < cfg.window_size - 1 and interval_sec > 0:
                 elapsed = time.perf_counter() - t0
@@ -71,11 +72,35 @@ def capture_live_ghost(
                 if sleep_time > 0:
                     time.sleep(sleep_time)
 
-    assert composed is not None
+    assert last_res is not None
     fmt = cfg.output_format.upper()
     if fmt in {"JPG", "JPEG"}:
-        composed.save(out, format="JPEG", quality=cfg.jpeg_quality, optimize=True)
+        last_res.image.save(out, format="JPEG", quality=cfg.jpeg_quality, optimize=True)
     else:
-        composed.save(out, format=fmt)
+        last_res.image.save(out, format=fmt)
 
-    return str(out), any_cut
+    return ScreenGhostResult(
+        output_path=str(out),
+        mode_used=last_res.mode_used,
+        scene_cut=any_cut,
+        motion_hint=last_res.motion.hint,
+        motion_detail=last_res.motion.to_dict(),
+    )
+
+
+def capture_live_ghost(
+    output_path: str | Path,
+    interval_sec: float = 0.25,
+    monitor: int = 1,
+    region: tuple[int, int, int, int] | None = None,
+    config: GhostConfig | None = None,
+) -> tuple[str, bool]:
+    """Backwards-compatible wrapper returning (saved_path, scene_cut_detected)."""
+    res = capture_live_ghost_result(
+        output_path=output_path,
+        interval_sec=interval_sec,
+        monitor=monitor,
+        region=region,
+        config=config,
+    )
+    return res.output_path, res.scene_cut

@@ -1,4 +1,4 @@
-"""Command-line interface for Ghost Vision."""
+"""Command-line interface for Ghost Vision (v0.2.0)."""
 
 from __future__ import annotations
 
@@ -12,9 +12,9 @@ from .core import (
     GhostConfig,
     VLM_SYSTEM_PROMPT_EN,
     VLM_SYSTEM_PROMPT_ZH,
-    compose_ghost_frame,
+    compose_ghost_result,
 )
-from .screen import capture_live_ghost
+from .screen import capture_live_ghost_result
 from .video import extract_ghost_frames_from_video
 
 
@@ -33,10 +33,26 @@ def _parse_region(text: str | None) -> tuple[int, int, int, int] | None:
 
 def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
+        "--mode",
+        choices=["diff", "blend"],
+        default="diff",
+        help="Compositing mode: 'diff' (v0.2 solid subject + cyan/violet trails) or 'blend' (55/30/15)",
+    )
+    parser.add_argument(
+        "--no-adaptive",
+        action="store_true",
+        help="Disable 3-tier adaptive routing (static passthrough & 1x3 strip on scene cuts)",
+    )
+    parser.add_argument(
+        "--no-strip",
+        action="store_true",
+        help="On hard scene cuts, emit single newest frame instead of 1x3 horizontal strip",
+    )
+    parser.add_argument(
         "--weights",
         type=_parse_float_tuple,
         default=(0.55, 0.30, 0.15),
-        help="Comma-separated weights from newest to oldest (default: 0.55,0.30,0.15)",
+        help="Comma-separated blend weights from newest to oldest (default: 0.55,0.30,0.15)",
     )
     parser.add_argument(
         "--blur",
@@ -47,13 +63,13 @@ def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--tint",
         action="store_true",
-        help="Apply subtle cool tint to the oldest ghost frame for monochrome/textured scenes",
+        help="In 'blend' mode, apply subtle cool tint to the oldest ghost frame",
     )
     parser.add_argument(
         "--scene-cut",
         type=float,
         default=0.32,
-        help="Hard scene-cut reset threshold in [0, 1] (default: 0.32)",
+        help="Hard scene-cut threshold in [0, 1] (default: 0.32)",
     )
     parser.add_argument(
         "--max-width",
@@ -77,6 +93,9 @@ def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
 
 def _config_from_args(args: argparse.Namespace) -> GhostConfig:
     return GhostConfig(
+        mode=args.mode,
+        adaptive=not args.no_adaptive,
+        strip_on_scene_cut=not args.no_strip,
         weights=args.weights,
         blur_radii=args.blur,
         enable_tint=args.tint,
@@ -90,7 +109,7 @@ def _config_from_args(args: argparse.Namespace) -> GhostConfig:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ghost-vision",
-        description="3-frame temporal motion-ghosting preprocessor for VLMs.",
+        description="Temporal motion-ghosting preprocessor (v0.2.0) for VLMs.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -100,7 +119,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_video.add_argument("-o", "--output-dir", required=True, help="Output directory")
     p_video.add_argument("--fps", type=float, default=8.0, help="Extraction FPS (default: 8.0)")
     p_video.add_argument("--stride", type=int, default=1, help="Emit 1 ghost frame every N frames")
-    p_video.add_argument("--max-frames", type=int, default=None, help="Cap total output frames")
+    p_video.add_argument("--max-frames", type=int, default=None, help="Cap total output frames (controls fast-seek sample points)")
+    p_video.add_argument(
+        "--seek-mode",
+        choices=["auto", "fast", "full"],
+        default="auto",
+        help="Frame extraction strategy: auto (default), fast (timestamp seek), or full (continuous decode)",
+    )
+    p_video.add_argument("--start-sec", type=float, default=None, help="Optional clip start time in seconds")
+    p_video.add_argument("--end-sec", type=float, default=None, help="Optional clip end time in seconds")
     p_video.add_argument("--ffmpeg-path", default=None, help="Explicit ffmpeg executable path")
     _add_common_config_args(p_video)
 
@@ -153,12 +180,16 @@ def main(argv: list[str] | None = None) -> int:
             fps=args.fps,
             stride=args.stride,
             max_frames=args.max_frames,
+            seek_mode=args.seek_mode,
+            start_sec=args.start_sec,
+            end_sec=args.end_sec,
             config=cfg,
             ffmpeg_path=args.ffmpeg_path,
         )
+        seek_note = " [fast-seek]" if res.fast_seek_used else ""
         print(
-            f"Generated {len(res.output_paths)} ghost frames "
-            f"(from {res.raw_frame_count} raw frames, {len(res.scene_cut_indices)} scene cuts) "
+            f"Generated {len(res.output_paths)} ghost frames{seek_note} "
+            f"(decoded {res.raw_frame_count} raw frames, {len(res.scene_cut_indices)} scene cuts) "
             f"in {res.output_dir}"
         )
         return 0
@@ -168,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             for p in args.inputs:
                 imgs.append(Image.open(p).convert("RGB"))
-            composed = compose_ghost_frame(imgs, config=cfg)
+            res = compose_ghost_result(imgs, config=cfg)
         finally:
             for im in imgs:
                 im.close()
@@ -176,22 +207,23 @@ def main(argv: list[str] | None = None) -> int:
         out = Path(args.output).expanduser().resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
         if cfg.output_format == "JPEG":
-            composed.save(out, format="JPEG", quality=cfg.jpeg_quality, optimize=True)
+            res.image.save(out, format="JPEG", quality=cfg.jpeg_quality, optimize=True)
         else:
-            composed.save(out, format=cfg.output_format)
-        print(f"Saved ghost frame to {out}")
+            res.image.save(out, format=cfg.output_format)
+        print(f"Saved ghost frame ({res.mode_used}) to {out}")
+        print(f"Motion hint: {res.motion.hint}")
         return 0
 
     if args.command == "screen":
-        saved, is_cut = capture_live_ghost(
+        res = capture_live_ghost_result(
             output_path=args.output,
             interval_sec=args.interval,
             monitor=args.monitor,
             region=args.region,
             config=cfg,
         )
-        cut_note = " (scene cut reset triggered)" if is_cut else ""
-        print(f"Saved live screen ghost frame to {saved}{cut_note}")
+        print(f"Saved live screen ghost frame ({res.mode_used}) to {res.output_path}")
+        print(f"Motion hint: {res.motion_hint}")
         return 0
 
     return 1
