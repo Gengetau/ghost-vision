@@ -1,5 +1,12 @@
-"""Ghost Vision: Temporal motion-ghosting for Vision-Language Models."""
+"""Ghost Vision: temporal motion-ghosting, trajectories and cut continuity for VLMs."""
 
+from .continuity import (
+    ContinuityReport,
+    continuity_report,
+    detect_cuts,
+    extract_burst,
+    trajectory_from_video,
+)
 from .core import (
     GhostCompositor,
     GhostConfig,
@@ -10,6 +17,18 @@ from .core import (
     analyze_motion,
     compose_ghost_frame,
     compose_ghost_result,
+)
+from .trajectory import (
+    TRAJECTORY_PROMPT_EN,
+    TRAJECTORY_PROMPT_ZH,
+    CutContinuityResult,
+    MotionTracking,
+    ObjectTrack,
+    TrackConfig,
+    TrajectoryResult,
+    compare_cut,
+    compose_trajectory,
+    track_objects,
 )
 from .video import VideoGhostResult, extract_ghost_frames_from_video
 
@@ -25,6 +44,21 @@ __all__ = [
     "VideoGhostResult",
     "VLM_SYSTEM_PROMPT_ZH",
     "VLM_SYSTEM_PROMPT_EN",
+    "TrackConfig",
+    "ObjectTrack",
+    "MotionTracking",
+    "TrajectoryResult",
+    "CutContinuityResult",
+    "track_objects",
+    "compose_trajectory",
+    "compare_cut",
+    "TRAJECTORY_PROMPT_ZH",
+    "TRAJECTORY_PROMPT_EN",
+    "ContinuityReport",
+    "continuity_report",
+    "detect_cuts",
+    "extract_burst",
+    "trajectory_from_video",
 ]
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"

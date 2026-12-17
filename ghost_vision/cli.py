@@ -1,8 +1,9 @@
-"""Command-line interface for Ghost Vision (v0.2.0)."""
+"""Command-line interface for Ghost Vision."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -14,7 +15,9 @@ from .core import (
     VLM_SYSTEM_PROMPT_ZH,
     compose_ghost_result,
 )
+from .continuity import continuity_report, trajectory_from_video
 from .screen import capture_live_ghost_result
+from .trajectory import TRAJECTORY_PROMPT_EN, TRAJECTORY_PROMPT_ZH, compose_trajectory
 from .video import extract_ghost_frames_from_video
 
 
@@ -41,12 +44,12 @@ def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--no-adaptive",
         action="store_true",
-        help="Disable 3-tier adaptive routing (static passthrough & 1x3 strip on scene cuts)",
+        help="Disable 3-tier adaptive routing (static passthrough, strip on cuts, strip/grid on zooms)",
     )
     parser.add_argument(
         "--no-strip",
         action="store_true",
-        help="On hard scene cuts, emit single newest frame instead of 1x3 horizontal strip",
+        help="Never tile frames: newest frame on hard cuts, ghost image on zooms, instead of a strip/grid",
     )
     parser.add_argument(
         "--weights",
@@ -96,6 +99,7 @@ def _config_from_args(args: argparse.Namespace) -> GhostConfig:
         mode=args.mode,
         adaptive=not args.no_adaptive,
         strip_on_scene_cut=not args.no_strip,
+        tile_on_wide_change=not args.no_strip,
         weights=args.weights,
         blur_radii=args.blur,
         enable_tint=args.tint,
@@ -109,7 +113,7 @@ def _config_from_args(args: argparse.Namespace) -> GhostConfig:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ghost-vision",
-        description="Temporal motion-ghosting preprocessor (v0.2.0) for VLMs.",
+        description="Temporal motion-ghosting, trajectory and cut-continuity preprocessor for VLMs.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -156,9 +160,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_config_args(p_screen)
 
+    # trajectory
+    p_traj = sub.add_parser(
+        "trajectory",
+        help="Compose 3..8 chronological frames into one image with numbered object paths",
+    )
+    p_traj.add_argument("inputs", nargs="*", help="Image paths ordered oldest -> newest")
+    p_traj.add_argument("--video", default=None, help="Take the frames from this video instead of images")
+    p_traj.add_argument("--at", type=float, default=0.0, help="Video timestamp in seconds where the burst starts")
+    p_traj.add_argument("--frames", type=int, default=6, help="Frames to take from the video, 3..12 (default: 6)")
+    p_traj.add_argument("--fps", type=float, default=12.0, help="Sampling FPS for --video (default: 12)")
+    p_traj.add_argument("--no-annotate", action="store_true", help="Do not draw numbered dots and arrows")
+    p_traj.add_argument("--ffmpeg-path", default=None, help="Explicit ffmpeg executable path")
+    p_traj.add_argument("-o", "--output", required=True, help="Output image path")
+    _add_common_config_args(p_traj)
+
+    # continuity
+    p_cont = sub.add_parser(
+        "continuity",
+        help="Check motion continuity across every hard cut of a video (A|B image + verdict per cut)",
+    )
+    p_cont.add_argument("input", help="Path to input video file")
+    p_cont.add_argument("-o", "--output-dir", required=True, help="Output directory")
+    p_cont.add_argument("--frames-per-side", type=int, default=5, help="Frames before/after each cut (default: 5)")
+    p_cont.add_argument("--fps", type=float, default=12.0, help="Sampling FPS around cuts (default: 12)")
+    p_cont.add_argument("--scene-threshold", type=float, default=0.3, help="FFmpeg scene score for a cut (default: 0.3)")
+    p_cont.add_argument("--max-cuts", type=int, default=12, help="Analyse at most this many cuts; 0 = all (default: 12)")
+    p_cont.add_argument("--ffmpeg-path", default=None, help="Explicit ffmpeg executable path")
+    _add_common_config_args(p_cont)
+
     # prompt
     p_prompt = sub.add_parser("prompt", help="Print ready-to-use VLM system prompt hint")
     p_prompt.add_argument("--lang", choices=["zh", "en"], default="zh")
+    p_prompt.add_argument(
+        "--kind",
+        choices=["ghost", "trajectory"],
+        default="ghost",
+        help="'ghost' for 3-frame ghost images, 'trajectory' for trajectory / A|B continuity images",
+    )
 
     return parser
 
@@ -166,9 +205,20 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        return _run(parser, args)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"ghost-vision: error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
     if args.command == "prompt":
-        print(VLM_SYSTEM_PROMPT_ZH if args.lang == "zh" else VLM_SYSTEM_PROMPT_EN)
+        if args.kind == "trajectory":
+            print(TRAJECTORY_PROMPT_ZH if args.lang == "zh" else TRAJECTORY_PROMPT_EN)
+        else:
+            print(VLM_SYSTEM_PROMPT_ZH if args.lang == "zh" else VLM_SYSTEM_PROMPT_EN)
         return 0
 
     cfg = _config_from_args(args)
@@ -212,6 +262,60 @@ def main(argv: list[str] | None = None) -> int:
             res.image.save(out, format=cfg.output_format)
         print(f"Saved ghost frame ({res.mode_used}) to {out}")
         print(f"Motion hint: {res.motion.hint}")
+        return 0
+
+    if args.command == "trajectory":
+        out = Path(args.output).expanduser().resolve()
+        if args.video:
+            if not 3 <= args.frames <= 12:
+                parser.error("--frames must be between 3 and 12")
+            res = trajectory_from_video(
+                video_path=args.video,
+                output_path=out,
+                at_sec=args.at,
+                frame_count=args.frames,
+                fps=args.fps,
+                config=cfg,
+                ffmpeg_path=args.ffmpeg_path,
+                annotate=not args.no_annotate,
+            )
+        else:
+            if not args.inputs:
+                parser.error("trajectory needs image paths or --video")
+            imgs = []
+            try:
+                for p in args.inputs:
+                    imgs.append(Image.open(p).convert("RGB"))
+                res = compose_trajectory(imgs, config=cfg, annotate=not args.no_annotate)
+            finally:
+                for im in imgs:
+                    im.close()
+            out.parent.mkdir(parents=True, exist_ok=True)
+            if cfg.output_format == "JPEG":
+                res.image.save(out, format="JPEG", quality=cfg.jpeg_quality, optimize=True)
+            else:
+                res.image.save(out, format=cfg.output_format)
+        print(f"Saved trajectory frame ({res.mode_used}) to {out}")
+        print(f"Motion hint: {res.hint}")
+        return 0
+
+    if args.command == "continuity":
+        report = continuity_report(
+            video_path=args.input,
+            output_dir=args.output_dir,
+            frames_per_side=args.frames_per_side,
+            fps=args.fps,
+            scene_threshold=args.scene_threshold,
+            max_cuts=args.max_cuts if args.max_cuts > 0 else None,
+            config=cfg,
+            ffmpeg_path=args.ffmpeg_path,
+        )
+        report_file = Path(report.output_dir) / "continuity_report.json"
+        report_file.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Found {report.cut_count} cuts, analysed {len(report.cuts)}; report: {report_file}")
+        for cut in report.cuts:
+            note = cut.get("hint") or cut.get("reason", "")
+            print(f"  cut {cut['index']:>2d} @ {cut['cut_sec']:>7.2f}s  {cut.get('verdict', 'skipped'):<14s} {note}")
         return 0
 
     if args.command == "screen":
