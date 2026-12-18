@@ -395,14 +395,16 @@ class TestCutContinuity(unittest.TestCase):
         a, b, c = _frame(_texture(60)), _frame(_texture(61)), _frame(_texture(62))
         # Shot A (6 frames), a very short shot B (3 frames), then shot C (5 frames).
         burst = [a] * 6 + [b] * 3 + [c] * 5
-        before, after, jump = _split_at_cut(burst, expected_index=6, frames_per_side=5)
-        self.assertGreater(jump, 0.06)
+        split = _split_at_cut(burst, expected_index=6, frames_per_side=5)
+        before, after = split.before, split.after
+        self.assertGreater(split.jump, 0.06)
         self.assertEqual(len(before), 5)
         self.assertTrue(all(f is a for f in before))
         self.assertEqual(len(after), 3)
         self.assertTrue(all(f is b for f in after))
         # Asking about the second cut gives B | C, with B not reaching back into A.
-        before, after, _ = _split_at_cut(burst, expected_index=9, frames_per_side=5)
+        split = _split_at_cut(burst, expected_index=9, frames_per_side=5)
+        before, after = split.before, split.after
         self.assertTrue(all(f is b for f in before) and len(before) == 3)
         self.assertTrue(all(f is c for f in after) and len(after) == 5)
 

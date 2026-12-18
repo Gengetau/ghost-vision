@@ -231,6 +231,9 @@ WIDE_CHANGE_HINT = (
     "计算无法判断是哪一种，请对比各帧判断"
 )
 
+# Same amount of change, but detailed scenery all over the frame did not move at all.
+STEADY_CAMERA_HINT = "镜头基本没动，是画面里的人物或物体在大幅动作，请对比各帧判断"
+
 # Most of the frame still differs after the measured pan is removed: a pan alone is not the story.
 PAN_RESIDUAL_HINT = "扣除平移后大部分画面仍在变化，可能同时有镜头推拉，请对比各帧判断"
 
@@ -635,7 +638,8 @@ def compose_ghost_result(
 
     direction_known = "整体画面" in motion.hint
     if cfg.object_hint and len(aligned_chrono) >= 3 and not scene_cut:
-        from .trajectory import track_objects  # local import: trajectory builds on this module
+        from .flow import camera_steady  # local imports: both build on this module
+        from .trajectory import track_objects
 
         tracking = track_objects(aligned_chrono)
         strength = f"变化强度 {motion.change_intensity:.3f}（局部峰值 {motion.local_peak:.2f}）"
@@ -647,6 +651,8 @@ def compose_ghost_result(
             # (a zoom whose focus is off-centre looks like one).
             direction_known = False
             motion.hint = f"{_unverified_shift_hint(motion.dx_pct, motion.dy_pct)}，{strength}"
+        if motion.wide_change and WIDE_CHANGE_HINT in motion.hint and camera_steady(aligned_chrono):
+            motion.hint = motion.hint.replace(WIDE_CHANGE_HINT, STEADY_CAMERA_HINT)
         if tracking.tracks:
             motion.objects = [t.to_dict() for t in tracking.tracks]
             if motion.wide_change and not tracking.camera and not direction_known:

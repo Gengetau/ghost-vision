@@ -17,6 +17,7 @@ from .core import (
 )
 from .continuity import continuity_report, trajectory_from_video
 from .screen import capture_live_ghost_result
+from .sheets import shot_sheets
 from .trajectory import TRAJECTORY_PROMPT_EN, TRAJECTORY_PROMPT_ZH, compose_trajectory
 from .video import extract_ghost_frames_from_video
 
@@ -32,6 +33,13 @@ def _parse_region(text: str | None) -> tuple[int, int, int, int] | None:
     if len(parts) != 4:
         raise argparse.ArgumentTypeError("region must be 'left,top,width,height'")
     return (parts[0], parts[1], parts[2], parts[3])
+
+
+def _parse_times(text: str) -> list[float]:
+    try:
+        return list(_parse_float_tuple(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected comma-separated seconds, e.g. 3.9,9.8,18.7") from exc
 
 
 def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
@@ -178,7 +186,7 @@ def build_parser() -> argparse.ArgumentParser:
     # continuity
     p_cont = sub.add_parser(
         "continuity",
-        help="Check motion continuity across every hard cut of a video (A|B image + verdict per cut)",
+        help="Check motion continuity across every cut of a video (A|B image + verdict per cut)",
     )
     p_cont.add_argument("input", help="Path to input video file")
     p_cont.add_argument("-o", "--output-dir", required=True, help="Output directory")
@@ -186,8 +194,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_cont.add_argument("--fps", type=float, default=12.0, help="Sampling FPS around cuts (default: 12)")
     p_cont.add_argument("--scene-threshold", type=float, default=0.3, help="FFmpeg scene score for a cut (default: 0.3)")
     p_cont.add_argument("--max-cuts", type=int, default=12, help="Analyse at most this many cuts; 0 = all (default: 12)")
+    p_cont.add_argument(
+        "--cut-times",
+        type=_parse_times,
+        default=None,
+        help="Comma-separated cut times in seconds; analyses all of them instead of detecting cuts",
+    )
+    p_cont.add_argument("--hard-cuts-only", action="store_true", help="Do not detect short dissolves")
+    p_cont.add_argument("--sheet", action="store_true", help="Also write overview images with 8 cuts each")
     p_cont.add_argument("--ffmpeg-path", default=None, help="Explicit ffmpeg executable path")
     _add_common_config_args(p_cont)
+
+    # sheets
+    p_sheets = sub.add_parser("sheets", help="One overview image per shot: a small grid of ghost frames")
+    p_sheets.add_argument("input", help="Path to input video file")
+    p_sheets.add_argument("-o", "--output-dir", required=True, help="Output directory")
+    p_sheets.add_argument(
+        "--cut-times",
+        type=_parse_times,
+        default=None,
+        help="Comma-separated shot boundaries in seconds (default: detect them)",
+    )
+    p_sheets.add_argument("--rows", type=int, default=2, help="Tile rows per sheet (default: 2)")
+    p_sheets.add_argument("--cols", type=int, default=3, help="Tile columns per sheet (default: 3)")
+    p_sheets.add_argument("--fps", type=float, default=8.0, help="Sampling FPS inside a tile (default: 8)")
+    p_sheets.add_argument("--scene-threshold", type=float, default=0.3, help="FFmpeg scene score for a cut (default: 0.3)")
+    p_sheets.add_argument("--sheet-size", type=int, default=1600, help="Longest side of a sheet in pixels (default: 1600)")
+    p_sheets.add_argument("--ffmpeg-path", default=None, help="Explicit ffmpeg executable path")
+    p_sheets.add_argument("--format", choices=["JPEG", "PNG", "WEBP"], default="JPEG", help="Output image format (default: JPEG)")
+    p_sheets.add_argument("--quality", type=int, default=85, help="JPEG quality 1-95 (default: 85)")
 
     # prompt
     p_prompt = sub.add_parser("prompt", help="Print ready-to-use VLM system prompt hint")
@@ -219,6 +254,24 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             print(TRAJECTORY_PROMPT_ZH if args.lang == "zh" else TRAJECTORY_PROMPT_EN)
         else:
             print(VLM_SYSTEM_PROMPT_ZH if args.lang == "zh" else VLM_SYSTEM_PROMPT_EN)
+        return 0
+
+    if args.command == "sheets":
+        sheets = shot_sheets(
+            video_path=args.input,
+            output_dir=args.output_dir,
+            cut_times=args.cut_times,
+            rows=args.rows,
+            cols=args.cols,
+            fps=args.fps,
+            scene_threshold=args.scene_threshold,
+            sheet_size=args.sheet_size,
+            config=GhostConfig(output_format=args.format, jpeg_quality=args.quality),
+            ffmpeg_path=args.ffmpeg_path,
+        )
+        report_file = Path(sheets.output_dir) / "shot_sheets.json"
+        report_file.write_text(json.dumps(sheets.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Wrote {len(sheets.output_paths)} sheets for {len(sheets.shots)} shots; report: {report_file}")
         return 0
 
     cfg = _config_from_args(args)
@@ -309,6 +362,9 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             max_cuts=args.max_cuts if args.max_cuts > 0 else None,
             config=cfg,
             ffmpeg_path=args.ffmpeg_path,
+            cut_times=args.cut_times,
+            soft_cuts=not args.hard_cuts_only,
+            sheet=args.sheet,
         )
         report_file = Path(report.output_dir) / "continuity_report.json"
         report_file.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")

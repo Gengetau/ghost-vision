@@ -18,6 +18,7 @@ from .core import (
     compose_ghost_frame,
     compose_ghost_result,
 )
+from .sheets import SHEET_PROMPT_EN, SHEET_PROMPT_ZH, ShotSheets, shot_sheets
 from .trajectory import (
     TRAJECTORY_PROMPT_EN,
     TRAJECTORY_PROMPT_ZH,
@@ -59,6 +60,10 @@ __all__ = [
     "detect_cuts",
     "extract_burst",
     "trajectory_from_video",
+    "ShotSheets",
+    "shot_sheets",
+    "SHEET_PROMPT_ZH",
+    "SHEET_PROMPT_EN",
 ]
 
 __version__ = "0.3.0"

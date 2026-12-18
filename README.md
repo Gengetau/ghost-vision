@@ -22,7 +22,8 @@
 
 1. **物体级方向识别**：3 帧以上时，`motion_hint` 会直接写出每个运动物体的方向、位置、位移和速度趋势，例如 `目标①（现位于中央）向右移动约 23% 画面宽度，匀速`。镜头在平移时会先做补偿再判断。（`GhostConfig(object_hint=False)` 可关闭。）
 2. **轨迹模式（`trajectory`）**：把 3–8 帧压成一张图。最新帧实色，早先位置是逐渐变淡的残影，编号圆点连成路径（1 最早），圆点间距就是每一步的快慢，能看出加速、减速和卡顿。
-3. **镜头衔接对比（`continuity`）**：自动找出视频里的硬切，逐个输出 A|B 对比图和判定（`consistent` 一致 / `reversed` 反向 / `changed` 改变 / `motion_starts` / `motion_stops` / `different_kind` / `no_motion` / `unclear`），并提示越轴与速度突变。
+3. **镜头衔接对比（`continuity`）**：自动找出视频里的硬切和约 0.25 秒以内的短溶变（也可以用 `--cut-times` 直接给切点），逐个输出 A|B 对比图和判定（`consistent` 一致 / `reversed` 反向 / `changed` 改变 / `motion_starts` / `motion_stops` / `different_kind` / `no_motion` / `unclear` / `no_cut` 给定时间处没有切换），并提示越轴与速度突变。
+4. **单镜汇总图（`sheets`）**：长片每个镜头只出一张 2×3 残影拼图，每格取该时间段动作最大的一刻，适合整集批审。
 
 **实测（可复现）**：带标准答案的合成基准 640 例，答对 597、**答错 0**、放弃 43；同一批数据上 v0.2.1 的全局方向提示答对 0。真实静态镜头误报 0/72。
 
@@ -43,9 +44,10 @@
 - 少于 3 帧不给方向；位移小于画面宽度约 2% 的小目标不报告；
 - 相邻两帧位移超过画面宽度 20% 的极快目标、快速平移镜头里的快速目标容易漏掉；
 - 全画面都在动的镜头（密集运动、动作戏、带视差的 3D 运镜）基本只会返回「无法判断」/`unclear`，真实影视片段的衔接判断目前还不实用；
-- 往复、折返运动不报告；
+- 往复、折返运动，以及原地旋转、原地放大不报告方向；
+- 2D 动画里的表情、口型、发丝等细小动作不报告，只追踪看得出位移的手、道具和人物；
 - 视觉模型评测只做了合成画面（第二轮已补测 gpt-6.3-astra、Gemini 4 与 Claude 5.5，见 [docs/vlm-eval-2026-12-17-round2.md](docs/vlm-eval-2026-12-17-round2.md)）和少量真实成片，实拍视频还没有测；
-- 推近 / 拉远镜头算不出来，只会明说「无法判断」并改发拼图让模型自己看（真实画面 34 题：轨迹模式的六宫格对 34，3 帧模式的三连格 + 提示对 30，很慢的推拉仍会漏）；快速叠化的转场默认也检不出来。
+- 推近 / 拉远镜头算不出来，只会明说「无法判断」并改发拼图让模型自己看（真实画面 34 题：轨迹模式的六宫格对 34，3 帧模式的三连格 + 提示对 30，很慢的推拉仍会漏）；超过约 0.25 秒的长溶变、淡入淡出默认检不出来，请用 `--cut-times` 指定。
 
 ---
 
@@ -119,13 +121,24 @@ ghost-vision trajectory --video demo.mp4 --at 12.5 --frames 6 --fps 12 -o traj.j
 ```
 终端会打印所用模式和一行 `Motion hint`（如 `目标①（现位于中央）向右移动约 44% 画面宽度，匀速`）。每个目标的结构化数据 `tracks`（方向、位移、速度趋势、路径点）通过 Python 接口或 MCP 工具获取。跟踪不到可信轨迹时自动退回普通残影图；大部分画面都在变（如镜头推拉）时改发带编号的多宫格 `fallback_grid`（模式名都以 `fallback_` 开头）。
 
-### 5. 镜头衔接检查：逐个硬切输出 A|B 对比图
+### 5. 镜头衔接检查：逐个切点输出 A|B 对比图
 ```bash
 ghost-vision continuity demo.mp4 -o ./cuts --frames-per-side 5 --fps 12
+
+# 已知剪辑点：全部分析，不受 --max-cuts 限制；--sheet 另外输出每张 8 个切点的总览图
+ghost-vision continuity demo.mp4 -o ./cuts --cut-times 3.9,9.8,18.7 --sheet
 ```
+短溶变的混合帧会自动剔除，给的时间是溶变的起点、中点或终点都可以。只要硬切时加 `--hard-cuts-only`。
 每个切点生成一张 `cut_序号_时间ms.jpg`，并在输出目录写入 `continuity_report.json`（判定、说明、速度比）。
 
-### 6. 获取配套 VLM 提示词
+### 6. 整片批审：每个镜头一张汇总图
+```bash
+ghost-vision sheets demo.mp4 -o ./sheets                              # 自动分镜，每镜 2 行 3 列
+ghost-vision sheets demo.mp4 -o ./sheets --cut-times 3.9,9.8 --rows 2 --cols 2
+```
+输出 `shot_序号_起始ms.jpg` 和 `shot_sheets.json`（每格的时间与提示）。
+
+### 7. 获取配套 VLM 提示词
 ```bash
 ghost-vision prompt --lang zh                    # 残影图
 ghost-vision prompt --lang zh --kind trajectory  # 轨迹图 / A|B 衔接图
@@ -147,12 +160,13 @@ ghost-vision prompt --lang zh --kind trajectory  # 轨迹图 / A|B 衔接图
 }
 ```
 
-提供 6 个工具：
+提供 7 个工具：
 - `ghost_from_video`：视频抽帧并输出 Ghost Vision 2.0 序列与逐帧 `motion_hint`（长视频自动 Fast-Seek）
 - `ghost_from_images`：合并多张顺序图并直接返回 `ImageContent` + `motion_hint`
 - `ghost_capture_screen`：实时连拍屏幕 3 帧并一轮直接返回 `ImageContent` + `motion_hint`
 - `ghost_trajectory`：把 3~8 帧（图片列表，或视频 + 起始秒数）合成一张轨迹图，返回 `ImageContent` + 每个目标的 `tracks`
-- `ghost_cut_continuity`：检查视频各硬切处的运动衔接，返回逐切点判定与前几张 A|B 对比图
+- `ghost_cut_continuity`：检查视频各切点的运动衔接，返回逐切点判定与前几张 A|B 对比图；`cut_times` 指定切点，`sheet=true` 把 8 个切点拼成一张
+- `ghost_shot_sheets`：整片批审，每个镜头返回一张残影汇总图
 - `get_ghost_vision_prompt`：返回教模型读图的系统提示词（`kind="ghost"` 残影图，`kind="trajectory"` 轨迹图 / 衔接图）
 
 ---
@@ -185,8 +199,13 @@ cut = compare_cut(frames_before, frames_after)
 cut.image.save("cut.jpg")
 print(cut.verdict, cut.hint)
 
-# 或者直接扫整段视频的所有硬切
+# 或者直接扫整段视频的切点；已知剪辑点时传 cut_times
 report = continuity_report("demo.mp4", "./cuts")
+report = continuity_report("demo.mp4", "./cuts", cut_times=[3.9, 9.8], sheet=True)
+
+# 每个镜头一张汇总图
+from ghost_vision import shot_sheets
+shot_sheets("demo.mp4", "./sheets")
 ```
 
 ---

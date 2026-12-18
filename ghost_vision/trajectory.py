@@ -34,6 +34,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .core import (
     PAN_RESIDUAL_HINT,
+    STEADY_CAMERA_HINT,
     WIDE_CHANGE_HINT,
     WIDE_CHANGE_SPREAD,
     GhostConfig,
@@ -41,6 +42,7 @@ from .core import (
     _prepare_frame,
     compose_ghost_result,
 )
+from .flow import FlowObject, camera_steady, follow_patches
 
 TRAJECTORY_PROMPT_ZH = (
     "你看到的图片是「Ghost Vision 轨迹图」，把一小段连续画面压进了一张图：\n"
@@ -98,6 +100,9 @@ class TrackConfig:
     min_straightness: float = 0.7
     # Largest allowed ratio between a track's biggest and smallest per-step change area.
     max_area_ratio: float = 8.0
+    # Follow the pixels themselves where change centroids give no clear path: drawn animation
+    # with held poses, spinning or deforming objects, bounces, starts from rest.
+    appearance_fallback: bool = True
     # Estimate and remove whole-frame camera translation before tracking.
     compensate_camera: bool = True
     # Camera compensation is only considered when at least this share of pixels changed.
@@ -128,6 +133,8 @@ class ObjectTrack:
     notes: list[str] = field(default_factory=list)
     # False when the object stopped before the newest frame.
     moving_at_end: bool = True
+    # "change": path from change centroids; "appearance": path from following the pixels.
+    method: str = "change"
 
     def to_dict(self) -> dict:
         return {
@@ -142,6 +149,7 @@ class ObjectTrack:
             "speed_trend": self.speed_trend,
             "notes": self.notes,
             "moving_at_end": self.moving_at_end,
+            "method": self.method,
             "frames": [f + 1 for f in self.frames],
             "points_pct": [[round(x, 1), round(y, 1)] for x, y in self.points_pct],
         }
@@ -168,8 +176,14 @@ class MotionTracking:
     _size: tuple[int, int] = field(default=(0, 0), repr=False)
 
     def explained_mask(self) -> np.ndarray | None:
-        """72x128 mask of the pixels whose change belongs to a tracked object, None without tracks."""
+        """72x128 mask of the pixels whose change belongs to a tracked object, None without tracks.
+
+        Following pixels also works on scenery that a zoom carries along, so appearance tracks
+        never explain a change away.
+        """
         if not self.tracks or self._ghost is None or self._current is None:
+            return None
+        if any(t.method == "appearance" for t in self.tracks):
             return None
         mask = _dilate(self._ghost.any(axis=0) | self._current)
         return _upsample_mask(mask, (128, 72)) > 0.0
@@ -595,6 +609,57 @@ def _verify_motion(
     return best <= cfg.verify_ratio * static_err
 
 
+def _track_from_flow(obj: FlowObject, w: int, h: int, last_step: int) -> ObjectTrack:
+    """Describe an appearance-tracked object the same way as a change-centroid track."""
+    pts, frames = obj.points, obj.frames
+    dx, dy = pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]
+    net = math.hypot(dx, dy)
+    hops = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:])]
+    begin, end = obj.moving_steps[0], obj.moving_steps[-1]
+    notes: list[str] = []
+    # Where is the path farthest from the straight line between its ends?
+    off = [abs((p[0] - pts[0][0]) * dy - (p[1] - pts[0][1]) * dx) / net for p in pts]
+    along = [((p[0] - pts[0][0]) * dx + (p[1] - pts[0][1]) * dy) / net for p in pts]
+    bend = [max(o, -a, a - net) for o, a in zip(off, along)]
+    k = int(np.argmax(bend))
+    if 0 < k < len(pts) - 1 and bend[k] >= max(0.01 * w, 0.2 * net):
+        first = _direction_label(pts[k][0] - pts[0][0], pts[k][1] - pts[0][1])
+        second = _direction_label(pts[-1][0] - pts[k][0], pts[-1][1] - pts[k][1])
+        if first != second:
+            notes.append(f"途中转向（先{first}、后{second}）")
+    held = [s for s in range(begin + 1, end) if s not in obj.moving_steps]
+    if held:
+        notes.append(f"移动途中有 {len(held)} 步停格（手绘动画常见的重复帧，或卡顿）")
+    if frames[0] > 0:
+        notes.append(f"只从第 {frames[0] + 1} 帧起追踪到，之前的位移未计入")
+    if begin > 0 and frames[0] == 0:
+        notes.append(f"前 {begin + 1} 帧静止，之后才起步")
+    if end != last_step:
+        notes.append(f"第 {end + 2} 帧之后停住")
+    span = hops[begin - frames[0] : end - frames[0] + 1]
+    trend = ""
+    if len(span) >= 3 and not held:
+        half = len(span) // 2
+        early, late = float(np.mean(span[:half])), float(np.mean(span[-half:]))
+        trend = "加速" if late > early * 1.45 else ("减速" if late < early * 0.69 else "匀速")
+    return ObjectTrack(
+        id=0,
+        frames=list(frames),
+        points_pct=[(x / w * 100.0, y / h * 100.0) for x, y in pts],
+        area_pct=float(obj.mask.mean()) * 100.0,
+        dx_pct=dx / w * 100.0,
+        dy_pct=dy / h * 100.0,
+        distance_pct=net / w * 100.0,
+        path_pct=max(sum(hops), net) / w * 100.0,
+        direction=_direction_label(dx, dy),
+        position=_position_label(pts[-1][0] / w * 100.0, pts[-1][1] / h * 100.0),
+        speed_trend=trend,
+        notes=notes,
+        moving_at_end=end == last_step,
+        method="appearance",
+    )
+
+
 def track_objects(
     frames_chronological: Sequence[Image.Image],
     config: TrackConfig | None = None,
@@ -765,6 +830,19 @@ def track_objects(
         )
         accepted.append((float(np.mean(step_areas)) * max(travelled, 1.0), track, regions, centres))
 
+    flow: dict[int, FlowObject] = {}
+    # Not while the camera moves: if the pan estimate is slightly off, scenery looks like movers.
+    if cfg.appearance_fallback and not camera_moved and len(accepted) < cfg.max_objects:
+        solved = {r for item in accepted for r in item[2]}
+        open_regions = [r for r in range(1, count + 1) if r not in solved]
+        region = np.isin(labels, open_regions)
+        if region.mean() >= cfg.min_object_area_pct / 100.0:
+            for obj in follow_patches(aligned, change, _dilate(region), min_disp):
+                track = _track_from_flow(obj, w, h, n - 2)
+                flow[id(track)] = obj
+                weight = float(obj.mask.sum()) * max(track.path_pct / 100.0 * w, 1.0)
+                accepted.append((weight, track, [], dict(zip(obj.frames, obj.points))))
+
     accepted.sort(key=lambda item: item[0], reverse=True)
     accepted = accepted[: cfg.max_objects]
 
@@ -774,6 +852,20 @@ def track_objects(
     newest = aligned[n - 1]
     for new_id, (_, track, regions, centres) in enumerate(accepted, start=1):
         track.id = new_id
+        obj = flow.get(id(track))
+        if obj is not None:
+            result._current |= obj.mask
+            for i, (px, py) in zip(obj.frames[:-1], obj.points):
+                sx, sy = int(round(px - obj.points[-1][0])), int(round(py - obj.points[-1][1]))
+                if sx or sy:
+                    differs = _pair_change(aligned[i], newest, camera_moved) > cfg.fg_threshold
+                    # Paint only what the object itself showed there, not old background that the
+                    # object covers now.
+                    own = _pair_change(_shift_content(newest, sx, sy, np.nan), aligned[i], True) < 0.10
+                    # What the newest frame shows here came along with the object: it is here now.
+                    here = _pair_change(_shift_content(aligned[i], -sx, -sy, np.nan), newest, True) < 0.10
+                    result._ghost[i] |= _shift_content(obj.mask, sx, sy, False) & differs & own & ~here
+            continue
         region_mask = _dilate(np.isin(labels, regions))
         known = sorted(centres)
         end = centres[known[-1]]
@@ -865,6 +957,30 @@ def _compose_grid(frames: Sequence[Image.Image], max_width: int | None) -> Image
     return canvas
 
 
+def contact_sheet(images: Sequence[Image.Image], labels: Sequence[str], cols: int, size: int = 1600) -> Image.Image:
+    """Equal tiles, left to right then top to bottom, each with its label in a bar above it.
+
+    The longest side of the sheet is at most `size` pixels.
+    """
+    if not images:
+        raise ValueError("contact_sheet needs at least one image.")
+    cols = max(1, min(cols, len(images)))
+    rows = (len(images) + cols - 1) // cols
+    gap = 6
+    bar = max(16, size // 60)
+    w0, h0 = images[0].size
+    scale = min((size - gap * (cols - 1)) / (cols * w0), (size - (gap + bar) * rows) / (rows * h0))
+    tile_w, tile_h = max(16, int(w0 * scale)), max(16, int(h0 * scale))
+    canvas = Image.new("RGB", (cols * tile_w + (cols - 1) * gap, rows * (tile_h + bar) + (rows - 1) * gap), (16, 16, 20))
+    draw = ImageDraw.Draw(canvas)
+    font = _load_font(int(bar * 0.72))
+    for i, (image, label) in enumerate(zip(images, labels)):
+        x, y = (i % cols) * (tile_w + gap), (i // cols) * (tile_h + bar + gap)
+        draw.text((x + 4, y + bar / 2), label, fill=(255, 255, 255), font=font, anchor="lm")
+        canvas.paste(image.convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS), (x, y + bar))
+    return canvas
+
+
 def _load_font(size: int):
     try:
         return ImageFont.load_default(size=size)
@@ -939,6 +1055,8 @@ def compose_trajectory(
             parts.append(
                 f"第 {jump + 1} 帧与第 {jump + 2} 帧之间画面突变（很可能是切镜），前后不是同一个连续镜头，请分开判断"
             )
+        elif not tracking.camera and camera_steady(prepared):
+            parts.append(STEADY_CAMERA_HINT)
         elif tracking.tracks:
             parts.append("上述目标之外，大部分画面也在变化，目标的位移可能是镜头运动造成的，请对比各帧判断")
         elif tracking.camera:
@@ -1009,6 +1127,10 @@ def compose_trajectory(
 # --------------------------------------------------------------------------- continuity
 
 
+# Share of changed pixels up to which a side of a cut counts as still.
+_STILL_CHANGE = 0.003
+
+
 def _main_motion(result: TrajectoryResult) -> tuple[str, float, float, float]:
     """Return (kind, vx, vy, speed) where the vector is percent-of-width per frame."""
     tracking = result.tracking
@@ -1016,6 +1138,8 @@ def _main_motion(result: TrajectoryResult) -> tuple[str, float, float, float]:
     aspect = h / float(w)
     if tracking.tracks:
         t = tracking.tracks[0]
+        if any("途中转向" in note for note in t.notes):
+            return "unknown", 0.0, 0.0, 0.0  # no single direction to compare
         span = max(1, t.frames[-1] - t.frames[0])
         vx = t.dx_pct / span
         vy = t.dy_pct * aspect / span
@@ -1083,10 +1207,18 @@ def compare_cut(
     }
     names = {"object": "物体运动", "camera": "纯运镜", "none": "基本静止"}
 
+    # "Starts" and "stops" need a side that is really still. Movement too small or too complex
+    # to track is not stillness.
+    if (kind_a == "none") != (kind_b == "none"):
+        if kind_a == "none" and before.tracking.change_ratio >= _STILL_CHANGE:
+            kind_a = details["before_kind"] = "unknown"
+        if kind_b == "none" and after.tracking.change_ratio >= _STILL_CHANGE:
+            kind_b = details["after_kind"] = "unknown"
+
     if "unknown" in (kind_a, kind_b):
         sides = "、".join(name for name, kind in (("切前", kind_a), ("切后", kind_b)) if kind == "unknown")
         verdict = "unclear"
-        hint = f"{sides}画面变化较大但无法可靠追踪主体，方向衔接请直接看图判断"
+        hint = f"{sides}画面有变化但无法可靠追踪主体，方向衔接请直接看图判断"
     elif kind_a == "none" and kind_b == "none":
         verdict, hint = "no_motion", "切镜前后都没有明显运动，无法比较方向"
     elif kind_a == "none":

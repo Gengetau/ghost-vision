@@ -21,6 +21,7 @@ from .core import (
 )
 from .continuity import continuity_report, trajectory_from_video
 from .screen import capture_live_ghost_result
+from .sheets import SHEET_PROMPT_ZH, shot_sheets
 from .trajectory import TRAJECTORY_PROMPT_EN, TRAJECTORY_PROMPT_ZH, compose_trajectory
 from .video import extract_ghost_frames_from_video
 
@@ -119,6 +120,7 @@ def create_server():
 
         Automatically uses fast timestamp seeking on long videos to avoid writing thousands of PNGs.
         Returns JSON with generated output paths, per-frame `motion_hint`, and reading guide.
+        To review a whole multi-shot video with few images, use `ghost_shot_sheets` instead.
         """
         cfg = GhostConfig(
             mode="blend" if mode == "blend" else "diff",
@@ -297,12 +299,20 @@ def create_server():
         max_width: int = 960,
         max_inline_images: int = 4,
         ffmpeg_path: str | None = None,
+        cut_times: list[float] | None = None,
+        soft_cuts: bool = True,
+        sheet: bool = False,
     ):
-        """Check motion continuity across the hard cuts of a video (max_cuts=0 means all cuts).
+        """Check motion continuity across the cuts of a video (max_cuts=0 means all cuts).
+
+        Hard cuts and short dissolves (up to ~0.25 s) are detected automatically; soft_cuts=False keeps
+        hard cuts only. If the edit list is known, pass `cut_times` in seconds: exactly those joins are
+        analysed, all of them. sheet=True packs 8 cuts into one overview image and returns those
+        inline with a short JSON; use it for more than a few cuts.
 
         For each cut writes a side-by-side image (A = just before the cut, B = just after) and a
         verdict: consistent / reversed / changed / motion_starts / motion_stops / different_kind /
-        no_motion / unclear (too busy to track), plus a speed ratio. The first `max_inline_images` images are returned inline.
+        no_motion / unclear (too busy to track) / no_cut (nothing changes at a given time), plus a speed ratio. The first `max_inline_images` images are returned inline.
         """
         cfg = GhostConfig(max_width=max_width if max_width > 0 else None)
         report = continuity_report(
@@ -314,8 +324,53 @@ def create_server():
             max_cuts=max_cuts if max_cuts > 0 else None,
             config=cfg,
             ffmpeg_path=ffmpeg_path,
+            cut_times=cut_times or None,  # some clients send [] for "not given"
+            soft_cuts=soft_cuts,
+            sheet=sheet,
         )
-        payload = {**report.to_dict(), "reading_guide": TRAJECTORY_PROMPT_ZH}
+        payload = {
+            **(report.summary() if sheet else report.to_dict()),
+            "reading_guide": TRAJECTORY_PROMPT_ZH,
+        }
+        images = report.sheet_paths if sheet else report.output_paths
+        inline = [Path(p) for p in images[: max(0, max_inline_images)]]
+        return _build_image_response(payload, inline, return_image=bool(inline))
+
+    @mcp.tool()
+    def ghost_shot_sheets(
+        video_path: str,
+        output_dir: str,
+        cut_times: list[float] | None = None,
+        rows: int = 2,
+        cols: int = 3,
+        fps: float = 8.0,
+        scene_threshold: float = 0.3,
+        sheet_size: int = 1600,
+        max_inline_images: int = 4,
+        ffmpeg_path: str | None = None,
+    ):
+        """Review a whole video: ONE overview image per shot, a rows x cols grid of ghost frames.
+
+        Shots are split at `cut_times` (seconds) or at automatically detected cuts; a single-shot clip
+        gives one sheet. Each tile shows the busiest moment of its time slice, labelled "shot-tile time".
+        All sheets are written to output_dir (see `path` of each shot), per-tile details to
+        `details_file`; the first `max_inline_images` are
+        also returned inline.
+        """
+        report = shot_sheets(
+            video_path=video_path,
+            output_dir=output_dir,
+            cut_times=cut_times or None,  # some clients send [] for "not given"
+            rows=rows,
+            cols=cols,
+            fps=fps,
+            scene_threshold=scene_threshold,
+            sheet_size=sheet_size,
+            ffmpeg_path=ffmpeg_path,
+        )
+        details = Path(report.output_dir) / "shot_sheets.json"
+        details.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        payload = {**report.summary(), "details_file": str(details), "reading_guide": SHEET_PROMPT_ZH}
         inline = [Path(p) for p in report.output_paths[: max(0, max_inline_images)]]
         return _build_image_response(payload, inline, return_image=bool(inline))
 

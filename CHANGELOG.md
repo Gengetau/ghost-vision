@@ -13,6 +13,11 @@
 - `benchmarks/synthetic_direction.py`：带标准答案的方向识别基准。
 - `benchmarks/vlm_eval.py`：视觉模型评测脚本，对比多种输入形式下模型的正确率与 token 消耗；结果在 `benchmarks/results/`，第二轮（gpt-6.3-astra、Gemini 4、Claude 5.5）见 [docs/vlm-eval-2026-12-17-round2.md](docs/vlm-eval-2026-12-17-round2.md)。
 - `tests/test_trajectory.py`：37 项新测试。
+- **动画追踪**：变化中心法给不出轨迹的区域，改用像素块匹配再试一次，能跟住一拍二的停格、边转边动的道具、从静止起步的动作（`TrackConfig.appearance_fallback` 可关）。轨迹新增 `method` 字段。
+- **短溶变检测与指定切点**：`detect_cuts` 默认能找出约 0.25 秒以内的溶变；`continuity_report` / CLI / MCP 新增 `cut_times`（全部分析，不受数量上限）与 `sheet`（8 个切点一张总览）。混合帧自动剔除。
+- **单镜汇总图**：`shot_sheets()`、CLI `ghost-vision sheets`、MCP `ghost_shot_sheets`，每个镜头一张残影拼图。
+- 大面积变化但镜头没动时，提示改为明说「镜头基本没动」。
+- `tests/test_animation.py`：22 项新测试；详情见 [docs/animation-and-cuts-2026-12-18.md](docs/animation-and-cuts-2026-12-18.md)。
 
 ### 修复
 
@@ -28,13 +33,16 @@
 
 - `strip_1x3` 不再只代表切镜，判断切镜请看 `scene_cut`；`motion_detail` 新增 `change_spread`、`wide_change`。
 
+- 切点数量会比以前多：短溶变现在也算切点，只要硬切请用 `soft_cuts=False` / `--hard-cuts-only`。
+- 切点一侧有动静但追踪不到时，判定由 `motion_starts` / `motion_stops` 改为 `unclear`；新增判定 `no_cut`。
+- 画面有局部变化时更慢：一集动画的四个镜头实测，6 帧轨迹图中位 162 → 约 300 ms，3 帧残影图 106 → 167 ms。
 - `motion_hint` 文本前面可能多出物体描述；开启物体提示后每次合成多约 20 ms（3 帧）。
 - 没有删除或重命名原有接口。
 
 ### 验证
 
-- 单元测试 44/44 通过。
+- 单元测试 66/66 通过。
 - 合成基准 640 例：答对 597，答错 0，放弃 43（v0.2.1 全局提示答对 0）。
 - 真实静态镜头误报扫描 0/72；复杂运动画面多数放弃判断。
 - 视觉模型评测（`gpt-5.5`、`gpt-5.4-mini`，58 个合成场景，852 次调用）：带 v0.3.0 提示时方向题 29–30/30；只看图时轨迹图 25–26/30、三帧残影图 12–21/30、三连格 13–26/30。详见 [docs/vlm-eval-2026-12-17.md](docs/vlm-eval-2026-12-17.md)。
-- 真实视频（32 个，302 组画面，未随仓库分发）：报出的 39 个方向（物体 29、镜头 10）里 37 条与稠密光流相差不超过 45°，近静止画面 0 误报。`gpt-6.3-astra` 的 34 道推拉镜头题，轨迹模式 + 提示从 16 升到 34，残影模式 + 提示从 8 升到 30。实拍视频尚未评测。
+- 真实视频（32 个，302 组画面，未随仓库分发）：报出的物体方向 39 条里 37 条与稠密光流相差不超过 45°，近静止画面 0 误报。`gpt-6.3-astra` 的 34 道推拉镜头题，轨迹模式 + 提示从 16 升到 34，残影模式 + 提示从 8 升到 30。实拍视频尚未评测。
